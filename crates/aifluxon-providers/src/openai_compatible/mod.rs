@@ -982,8 +982,7 @@ fn json_string_serialized_len(s: &str) -> usize {
     let bytes = s.as_bytes();
     // Process 64-byte chunks without inner branches so LLVM auto-vectorizes the common escape-free case.
     let mut has_escape = false;
-    let chunks = bytes.chunks_exact(64);
-    let remainder = chunks.remainder();
+    let (chunks, remainder) = bytes.as_chunks::<64>();
     for chunk in chunks {
         let mut chunk_escape = false;
         for &byte in chunk {
