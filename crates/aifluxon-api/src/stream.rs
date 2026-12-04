@@ -2,6 +2,10 @@ pub use aifluxon_core::{RunEvent, RunEventEnvelope};
 
 pub trait RunEventSink: Send + Sync {
     fn emit(&self, event: RunEventEnvelope);
+
+    fn is_noop(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -9,6 +13,10 @@ pub struct NoopRunEventSink;
 
 impl RunEventSink for NoopRunEventSink {
     fn emit(&self, _event: RunEventEnvelope) {}
+
+    fn is_noop(&self) -> bool {
+        true
+    }
 }
 
 /// Transport-neutral event stream. Channel implementation details remain private.
@@ -22,6 +30,25 @@ impl RunEventStream {
     }
     pub async fn next(&mut self) -> Option<RunEventEnvelope> {
         self.receiver.recv().await
+    }
+
+    /// Awaits at least one event, then drains up to `max` immediately-ready events.
+    pub async fn recv_batch(&mut self, out: &mut Vec<RunEventEnvelope>, max: usize) -> usize {
+        out.clear();
+        if max == 0 {
+            return 0;
+        }
+        let Some(first) = self.receiver.recv().await else {
+            return 0;
+        };
+        out.push(first);
+        while out.len() < max {
+            match self.receiver.try_recv() {
+                Ok(event) => out.push(event),
+                Err(_) => break,
+            }
+        }
+        out.len()
     }
 
     #[cfg(test)]

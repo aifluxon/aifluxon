@@ -1,9 +1,19 @@
 use crate::CapabilityId;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
-#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct SkillId(String);
+
+impl<'de> Deserialize<'de> for SkillId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(raw).map_err(serde::de::Error::custom)
+    }
+}
 
 impl SkillId {
     pub fn parse(value: impl Into<String>) -> Result<Self, SkillIdError> {
@@ -59,5 +69,23 @@ mod tests {
             SkillId::parse("data-analysis-2").unwrap().as_str(),
             "data-analysis-2"
         );
+    }
+
+    #[test]
+    fn deserializing_skill_id_enforces_validation() {
+        for invalid in [
+            r#""""#,
+            r#""Upper""#,
+            r#""../escape""#,
+            r#""double--dash""#,
+            r#""ends-""#,
+        ] {
+            assert!(
+                serde_json::from_str::<SkillId>(invalid).is_err(),
+                "expected invalid SkillId JSON to fail: {invalid}"
+            );
+        }
+        let valid: SkillId = serde_json::from_str(r#""data-analysis-2""#).unwrap();
+        assert_eq!(valid.as_str(), "data-analysis-2");
     }
 }

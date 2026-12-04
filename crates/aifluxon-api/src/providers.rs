@@ -256,7 +256,7 @@ fn apply_http_tuning(
                 "Invalid http_client configuration.",
             )
         })?;
-        aifluxon_providers::build_http_client(config.http_client_tuning.clone()).map_err(
+        aifluxon_providers::validate_http_client_tuning(&config.http_client_tuning).map_err(
             |message| AifluxonError::new(AifluxonErrorKind::InvalidConfiguration, message),
         )?;
     }

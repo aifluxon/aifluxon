@@ -11,6 +11,7 @@ use serde_json::{json, Map, Value};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use zeroize::Zeroize;
 
@@ -22,6 +23,11 @@ const KEY_LEN: usize = 32;
 const M_COST: u32 = 64 * 1024;
 const T_COST: u32 = 3;
 const P_COST: u32 = 1;
+const MAX_M_COST: u32 = 1024 * 1024;
+const MAX_T_COST: u32 = 32;
+const MAX_P_COST: u32 = 16;
+
+static VAULT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub struct EncryptedFileSecretStore {
     path: PathBuf,
@@ -35,6 +41,14 @@ struct VaultState {
     t_cost: u32,
     p_cost: u32,
     values: Option<Map<String, Value>>,
+}
+
+impl Drop for VaultState {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.as_mut() {
+            key.zeroize();
+        }
+    }
 }
 
 impl EncryptedFileSecretStore {
@@ -78,7 +92,7 @@ impl EncryptedFileSecretStore {
         if self.path.exists() {
             let bytes = fs::read(&self.path).map_err(store_io)?;
             let parsed = parse_vault(&bytes)?;
-            let key = derive_key(
+            let mut key = derive_key(
                 password.expose().as_bytes(),
                 &parsed.salt,
                 parsed.m_cost,
@@ -86,30 +100,44 @@ impl EncryptedFileSecretStore {
                 parsed.p_cost,
             )?;
             let cipher = XChaCha20Poly1305::new(Key::from_slice(&key));
-            let plaintext = cipher
-                .decrypt(
-                    XNonce::from_slice(&parsed.nonce),
-                    parsed.ciphertext.as_ref(),
-                )
-                .map_err(|_| {
-                    AuthError::new(
+            let decrypt_result = cipher.decrypt(
+                XNonce::from_slice(&parsed.nonce),
+                parsed.ciphertext.as_ref(),
+            );
+            let mut plaintext = match decrypt_result {
+                Ok(plaintext) => plaintext,
+                Err(_) => {
+                    key.zeroize();
+                    return Err(AuthError::new(
                         AuthErrorKind::CredentialCorrupted,
                         "Encrypted credential vault could not be unlocked.",
-                    )
-                })?;
-            let values: Value = serde_json::from_slice(&plaintext).map_err(|_| {
-                AuthError::new(
+                    ));
+                }
+            };
+            let parsed_values = serde_json::from_slice::<Value>(&plaintext);
+            plaintext.zeroize();
+            let values = match parsed_values {
+                Ok(values) => values,
+                Err(_) => {
+                    key.zeroize();
+                    return Err(AuthError::new(
+                        AuthErrorKind::CredentialCorrupted,
+                        "Encrypted credential vault is corrupted.",
+                    ));
+                }
+            };
+            let Some(object) = values.as_object().cloned() else {
+                key.zeroize();
+                return Err(AuthError::new(
                     AuthErrorKind::CredentialCorrupted,
                     "Encrypted credential vault is corrupted.",
-                )
-            })?;
-            let object = values.as_object().cloned().ok_or_else(|| {
-                AuthError::new(
-                    AuthErrorKind::CredentialCorrupted,
-                    "Encrypted credential vault is corrupted.",
-                )
-            })?;
+                ));
+            };
+            if let Some(old_key) = state.key.as_mut() {
+                old_key.zeroize();
+            }
             state.key = Some(key);
+            key.zeroize();
             state.salt = Some(parsed.salt);
             state.m_cost = parsed.m_cost;
             state.t_cost = parsed.t_cost;
@@ -119,15 +147,18 @@ impl EncryptedFileSecretStore {
         } else {
             let mut salt = [0_u8; SALT_LEN];
             rand::thread_rng().fill_bytes(&mut salt);
-            let key = derive_key(password.expose().as_bytes(), &salt, M_COST, T_COST, P_COST)?;
+            let mut key = derive_key(password.expose().as_bytes(), &salt, M_COST, T_COST, P_COST)?;
+            if let Some(old_key) = state.key.as_mut() {
+                old_key.zeroize();
+            }
             state.key = Some(key);
+            key.zeroize();
             state.salt = Some(salt);
             state.m_cost = M_COST;
             state.t_cost = T_COST;
             state.p_cost = P_COST;
             state.values = Some(Map::new());
-            drop(state);
-            self.persist()
+            self.persist_locked(&state)
         }
     }
 
@@ -144,33 +175,33 @@ impl EncryptedFileSecretStore {
         state.values = None;
     }
 
-    fn persist(&self) -> Result<(), AuthError> {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let key = state.key.ok_or_else(locked)?;
-        let salt = state.salt.ok_or_else(locked)?;
-        let values = Value::Object(state.values.clone().unwrap_or_default());
-        let plaintext = serde_json::to_vec(&values)
+    fn persist_locked(&self, state: &VaultState) -> Result<(), AuthError> {
+        let key = state.key.as_ref().ok_or_else(locked)?;
+        let salt = state.salt.as_ref().ok_or_else(locked)?;
+        let empty = Map::new();
+        let map = state.values.as_ref().unwrap_or(&empty);
+        let mut plaintext = serde_json::to_vec(map)
             .map_err(|error| AuthError::new(AuthErrorKind::CredentialStore, error.to_string()))?;
         let mut nonce = [0_u8; NONCE_LEN];
         rand::thread_rng().fill_bytes(&mut nonce);
-        let cipher = XChaCha20Poly1305::new(Key::from_slice(&key));
-        let ciphertext = cipher
-            .encrypt(XNonce::from_slice(&nonce), plaintext.as_ref())
-            .map_err(|_| {
-                AuthError::new(
-                    AuthErrorKind::CredentialStore,
-                    "Encrypted credential vault could not be written.",
-                )
-            })?;
-        let path = self.path.clone();
-        let m_cost = state.m_cost;
-        let t_cost = state.t_cost;
-        let p_cost = state.p_cost;
-        drop(state);
-        write_vault(&path, &salt, m_cost, t_cost, p_cost, &nonce, &ciphertext)
+        let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
+        let encrypted = cipher.encrypt(XNonce::from_slice(&nonce), plaintext.as_ref());
+        plaintext.zeroize();
+        let ciphertext = encrypted.map_err(|_| {
+            AuthError::new(
+                AuthErrorKind::CredentialStore,
+                "Encrypted credential vault could not be written.",
+            )
+        })?;
+        write_vault(
+            &self.path,
+            salt,
+            state.m_cost,
+            state.t_cost,
+            state.p_cost,
+            &nonce,
+            &ciphertext,
+        )
     }
 }
 
@@ -261,6 +292,18 @@ fn parse_vault(bytes: &[u8]) -> Result<ParsedVault, AuthError> {
     let m_cost = u32::from_le_bytes(bytes[26..30].try_into().unwrap());
     let t_cost = u32::from_le_bytes(bytes[30..34].try_into().unwrap());
     let p_cost = u32::from_le_bytes(bytes[34..38].try_into().unwrap());
+    if m_cost == 0
+        || m_cost > MAX_M_COST
+        || t_cost == 0
+        || t_cost > MAX_T_COST
+        || p_cost == 0
+        || p_cost > MAX_P_COST
+    {
+        return Err(AuthError::new(
+            AuthErrorKind::CredentialCorrupted,
+            "Encrypted credential vault KDF parameters exceed safety bounds.",
+        ));
+    }
     let mut nonce = [0_u8; NONCE_LEN];
     nonce.copy_from_slice(&bytes[38..62]);
     Ok(ParsedVault {
@@ -306,16 +349,25 @@ fn write_vault(
         fs::create_dir_all(parent).map_err(store_io)?;
     }
     let encoded = encode_vault(salt, m_cost, t_cost, p_cost, nonce, ciphertext);
-    let tmp = path.with_extension("vault.tmp");
+    let seq = VAULT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("credentials.vault");
+    let tmp = path.with_file_name(format!("{file_name}.tmp-{}-{seq}", std::process::id()));
     {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp)
-            .map_err(store_io)?;
-        file.write_all(&encoded).map_err(store_io)?;
-        file.sync_all().map_err(store_io)?;
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp).map_err(store_io)?;
+        if let Err(error) = file.write_all(&encoded).and_then(|_| file.sync_all()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(store_io(error));
+        }
     }
     #[cfg(unix)]
     {
@@ -349,36 +401,32 @@ impl SecretStore for EncryptedFileSecretStore {
     }
 
     fn set(&self, key: &str, value: &SecretString) -> Result<(), AuthError> {
-        {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if state.key.is_none() {
-                return Err(locked());
-            }
-            state
-                .values
-                .get_or_insert_with(Map::new)
-                .insert(key.to_string(), json!(value.expose()));
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.key.is_none() {
+            return Err(locked());
         }
-        self.persist()
+        state
+            .values
+            .get_or_insert_with(Map::new)
+            .insert(key.to_string(), json!(value.expose()));
+        self.persist_locked(&state)
     }
 
     fn delete(&self, key: &str) -> Result<(), AuthError> {
-        {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if state.key.is_none() {
-                return Err(locked());
-            }
-            if let Some(values) = state.values.as_mut() {
-                values.remove(key);
-            }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.key.is_none() {
+            return Err(locked());
         }
-        self.persist()
+        if let Some(values) = state.values.as_mut() {
+            values.remove(key);
+        }
+        self.persist_locked(&state)
     }
 }
 
@@ -482,6 +530,21 @@ mod tests {
         let left = fs::read(a.path()).unwrap();
         let right = fs::read(b.path()).unwrap();
         assert_ne!(&left[10..26], &right[10..26]);
+    }
+
+    #[test]
+    fn absurd_argon2_kdf_parameters_are_rejected_without_allocating() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("dos.vault");
+        let store = EncryptedFileSecretStore::new(&path);
+        store.unlock(&SecretString::new("pw")).unwrap();
+        store.lock();
+        let mut bytes = fs::read(&path).unwrap();
+        // Overwrite m_cost with u32::MAX (4 TiB) to verify bounds rejection.
+        bytes[26..30].copy_from_slice(&u32::MAX.to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+        let error = store.unlock(&SecretString::new("pw")).unwrap_err();
+        assert_eq!(error.kind(), AuthErrorKind::CredentialCorrupted);
     }
 
     #[cfg(unix)]

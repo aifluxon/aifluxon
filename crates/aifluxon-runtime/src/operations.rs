@@ -58,6 +58,8 @@ struct OperationRecord {
 #[derive(Default)]
 struct OperationStoreInner {
     operations: HashMap<OperationId, OperationRecord>,
+    by_run: HashMap<RunId, Vec<OperationId>>,
+    expiring: HashSet<OperationId>,
     terminal_runs: HashSet<RunId>,
     terminal_order: VecDeque<RunId>,
 }
@@ -108,6 +110,35 @@ impl InMemoryOperationStore {
         Ok(record)
     }
 
+    fn expire_one(&self, run_id: &RunId, operation_id: &OperationId) -> Result<(), OperationError> {
+        let notify = {
+            let mut inner = self.lock()?;
+            let now = SystemTime::now();
+            let expired = {
+                let record = Self::record_for_run_mut(&mut inner, run_id, operation_id)?;
+                if record.state == OperationState::Pending
+                    && record
+                        .operation
+                        .deadline
+                        .is_some_and(|deadline| deadline <= now)
+                {
+                    record.state = OperationState::Expired;
+                    Some(record.notify.clone())
+                } else {
+                    None
+                }
+            };
+            if expired.is_some() {
+                inner.expiring.remove(operation_id);
+            }
+            expired
+        };
+        if let Some(notify) = notify {
+            notify.notify_waiters();
+        }
+        Ok(())
+    }
+
     pub fn register(&self, operation: PendingOperation) -> Result<(), OperationError> {
         let mut inner = self.lock()?;
         if inner.terminal_runs.contains(&operation.run_id) {
@@ -122,8 +153,14 @@ impl InMemoryOperationStore {
         {
             return Err(OperationError::Expired);
         }
+        let op_id = operation.id;
+        let run_id = operation.run_id;
+        if operation.deadline.is_some() {
+            inner.expiring.insert(op_id);
+        }
+        inner.by_run.entry(run_id).or_default().push(op_id);
         inner.operations.insert(
-            operation.id,
+            op_id,
             OperationRecord {
                 operation,
                 state: OperationState::Pending,
@@ -136,17 +173,53 @@ impl InMemoryOperationStore {
 
     pub fn snapshot(&self, run_id: &RunId) -> Result<Vec<OperationSnapshot>, OperationError> {
         let inner = self.lock()?;
-        let mut snapshots = inner
-            .operations
-            .values()
-            .filter(|record| &record.operation.run_id == run_id)
-            .map(|record| OperationSnapshot {
-                operation: record.operation.clone(),
-                state: record.state.clone(),
-            })
-            .collect::<Vec<_>>();
-        snapshots.sort_by_key(|snapshot| snapshot.operation.id.hyphenated());
+        let Some(op_ids) = inner.by_run.get(run_id) else {
+            return Ok(Vec::new());
+        };
+        let mut snapshots = Vec::with_capacity(op_ids.len());
+        for op_id in op_ids {
+            if let Some(record) = inner.operations.get(op_id) {
+                snapshots.push(OperationSnapshot {
+                    operation: record.operation.clone(),
+                    state: record.state.clone(),
+                });
+            }
+        }
+        snapshots.sort_by_key(|snapshot| snapshot.operation.id);
         Ok(snapshots)
+    }
+
+    pub fn has_pending_operations(&self, run_id: &RunId) -> Result<bool, OperationError> {
+        let inner = self.lock()?;
+        let Some(op_ids) = inner.by_run.get(run_id) else {
+            return Ok(false);
+        };
+        Ok(op_ids.iter().any(|op_id| {
+            inner
+                .operations
+                .get(op_id)
+                .is_some_and(|record| record.state == OperationState::Pending)
+        }))
+    }
+
+    /// Atomically marks a run terminal if it has no non-terminal operations.
+    /// Returns `Ok(true)` if marked terminal, `Ok(false)` if non-terminal operations exist.
+    pub fn try_mark_run_terminal_if_idle(&self, run_id: &RunId) -> Result<bool, OperationError> {
+        let mut inner = self.lock()?;
+        if let Some(op_ids) = inner.by_run.get(run_id) {
+            if op_ids.iter().any(|op_id| {
+                inner
+                    .operations
+                    .get(op_id)
+                    .is_some_and(|record| !record.state.is_terminal())
+            }) {
+                return Ok(false);
+            }
+        }
+        if inner.terminal_runs.insert(*run_id) {
+            inner.terminal_order.push_back(*run_id);
+        }
+        Ok(true)
     }
 
     pub fn snapshot_operation(
@@ -168,28 +241,45 @@ impl InMemoryOperationStore {
         operation_id: &OperationId,
         decision: OperationDecision,
     ) -> Result<(), OperationError> {
-        let notify = {
+        let (notify, expired) = {
             let mut inner = self.lock()?;
             if inner.terminal_runs.contains(run_id) {
                 return Err(OperationError::RunTerminal);
             }
-            let record = Self::record_for_run_mut(&mut inner, run_id, operation_id)?;
-            if record.state != OperationState::Pending {
-                return Err(OperationError::AlreadyResolved);
-            }
-            if record.operation.mode == OperationMode::DeferredCommit
-                && matches!(decision, OperationDecision::Approve { .. })
-            {
-                return Err(OperationError::DeferredCommitRequired);
-            }
-            record.state = match &decision {
-                OperationDecision::Approve { .. } => OperationState::Approved,
-                OperationDecision::Reject { .. } => OperationState::Rejected,
+            let now = SystemTime::now();
+            let outcome = {
+                let record = Self::record_for_run_mut(&mut inner, run_id, operation_id)?;
+                if record.state != OperationState::Pending {
+                    return Err(OperationError::AlreadyResolved);
+                }
+                if record
+                    .operation
+                    .deadline
+                    .is_some_and(|deadline| deadline <= now)
+                {
+                    record.state = OperationState::Expired;
+                    (record.notify.clone(), true)
+                } else {
+                    if record.operation.mode == OperationMode::DeferredCommit
+                        && matches!(decision, OperationDecision::Approve { .. })
+                    {
+                        return Err(OperationError::DeferredCommitRequired);
+                    }
+                    record.state = match &decision {
+                        OperationDecision::Approve { .. } => OperationState::Approved,
+                        OperationDecision::Reject { .. } => OperationState::Rejected,
+                    };
+                    record.decision = Some(decision);
+                    (record.notify.clone(), false)
+                }
             };
-            record.decision = Some(decision);
-            record.notify.clone()
+            inner.expiring.remove(operation_id);
+            outcome
         };
         notify.notify_waiters();
+        if expired {
+            return Err(OperationError::Expired);
+        }
         Ok(())
     }
 
@@ -199,7 +289,7 @@ impl InMemoryOperationStore {
         operation_id: &OperationId,
     ) -> Result<OperationDecision, OperationError> {
         loop {
-            let (notified, state, decision, mode) = {
+            let (notified, state, decision, mode, deadline) = {
                 let inner = self.lock()?;
                 let record = Self::record_for_run(&inner, run_id, operation_id)?;
                 (
@@ -207,13 +297,29 @@ impl InMemoryOperationStore {
                     record.state.clone(),
                     record.decision.clone(),
                     record.operation.mode,
+                    record.operation.deadline,
                 )
             };
             if mode != OperationMode::BlockingApproval {
                 return Err(OperationError::BlockingWaitRequired);
             }
             match state {
-                OperationState::Pending => notified.await,
+                OperationState::Pending => match deadline {
+                    Some(deadline) => match deadline.duration_since(SystemTime::now()) {
+                        Ok(remaining) if !remaining.is_zero() => {
+                            tokio::select! {
+                                _ = notified => {}
+                                _ = tokio::time::sleep(remaining) => {
+                                    let _ = self.expire_one(run_id, operation_id);
+                                }
+                            }
+                        }
+                        _ => {
+                            let _ = self.expire_one(run_id, operation_id);
+                        }
+                    },
+                    None => notified.await,
+                },
                 OperationState::Approved | OperationState::Rejected => {
                     return decision.ok_or(OperationError::InvalidState)
                 }
@@ -235,7 +341,7 @@ impl InMemoryOperationStore {
         operation_id: &OperationId,
     ) -> Result<OperationDecision, OperationError> {
         loop {
-            let (notified, state, decision, mode) = {
+            let (notified, state, decision, mode, deadline) = {
                 let inner = self.lock()?;
                 let record = Self::record_for_run(&inner, run_id, operation_id)?;
                 (
@@ -243,13 +349,29 @@ impl InMemoryOperationStore {
                     record.state.clone(),
                     record.decision.clone(),
                     record.operation.mode,
+                    record.operation.deadline,
                 )
             };
             if mode != OperationMode::DeferredCommit {
                 return Err(OperationError::DeferredCommitRequired);
             }
             match state {
-                OperationState::Pending => notified.await,
+                OperationState::Pending => match deadline {
+                    Some(deadline) => match deadline.duration_since(SystemTime::now()) {
+                        Ok(remaining) if !remaining.is_zero() => {
+                            tokio::select! {
+                                _ = notified => {}
+                                _ = tokio::time::sleep(remaining) => {
+                                    let _ = self.expire_one(run_id, operation_id);
+                                }
+                            }
+                        }
+                        _ => {
+                            let _ = self.expire_one(run_id, operation_id);
+                        }
+                    },
+                    None => notified.await,
+                },
                 OperationState::Committing => return Ok(OperationDecision::Approve { data: None }),
                 OperationState::Rejected => return decision.ok_or(OperationError::InvalidState),
                 OperationState::Cancelled => return Err(OperationError::Cancelled),
@@ -269,22 +391,39 @@ impl InMemoryOperationStore {
         run_id: &RunId,
         operation_id: &OperationId,
     ) -> Result<(), OperationError> {
-        let notify = {
+        let (notify, expired) = {
             let mut inner = self.lock()?;
             if inner.terminal_runs.contains(run_id) {
                 return Err(OperationError::RunTerminal);
             }
-            let record = Self::record_for_run_mut(&mut inner, run_id, operation_id)?;
-            if record.operation.mode != OperationMode::DeferredCommit {
-                return Err(OperationError::DeferredCommitRequired);
-            }
-            if record.state != OperationState::Pending {
-                return Err(OperationError::AlreadyResolved);
-            }
-            record.state = OperationState::Committing;
-            record.notify.clone()
+            let now = SystemTime::now();
+            let outcome = {
+                let record = Self::record_for_run_mut(&mut inner, run_id, operation_id)?;
+                if record.operation.mode != OperationMode::DeferredCommit {
+                    return Err(OperationError::DeferredCommitRequired);
+                }
+                if record.state != OperationState::Pending {
+                    return Err(OperationError::AlreadyResolved);
+                }
+                if record
+                    .operation
+                    .deadline
+                    .is_some_and(|deadline| deadline <= now)
+                {
+                    record.state = OperationState::Expired;
+                    (record.notify.clone(), true)
+                } else {
+                    record.state = OperationState::Committing;
+                    (record.notify.clone(), false)
+                }
+            };
+            inner.expiring.remove(operation_id);
+            outcome
         };
         notify.notify_waiters();
+        if expired {
+            return Err(OperationError::Expired);
+        }
         Ok(())
     }
 
@@ -332,21 +471,23 @@ impl InMemoryOperationStore {
             if inner.terminal_runs.insert(*run_id) {
                 inner.terminal_order.push_back(*run_id);
             }
-            inner
-                .operations
-                .values_mut()
-                .filter(|record| {
-                    record.operation.run_id == *run_id
-                        && matches!(
-                            record.state,
-                            OperationState::Pending | OperationState::Approved
-                        )
-                })
-                .map(|record| {
-                    record.state = OperationState::Cancelled;
-                    record.notify.clone()
-                })
-                .collect::<Vec<_>>()
+            let Some(op_ids) = inner.by_run.get(run_id).cloned() else {
+                return Ok(0);
+            };
+            let mut notifies = Vec::new();
+            for op_id in op_ids {
+                if let Some(record) = inner.operations.get_mut(&op_id) {
+                    if matches!(
+                        record.state,
+                        OperationState::Pending | OperationState::Approved
+                    ) {
+                        record.state = OperationState::Cancelled;
+                        notifies.push(record.notify.clone());
+                        inner.expiring.remove(&op_id);
+                    }
+                }
+            }
+            notifies
         };
         let count = notifies.len();
         for notify in notifies {
@@ -358,21 +499,40 @@ impl InMemoryOperationStore {
     pub fn expire(&self, now: SystemTime) -> Result<usize, OperationError> {
         let notifies = {
             let mut inner = self.lock()?;
-            inner
-                .operations
-                .values_mut()
-                .filter(|record| {
-                    record.state == OperationState::Pending
+            if inner.expiring.is_empty() {
+                return Ok(0);
+            }
+            let mut expired_ids = Vec::new();
+            let mut notifies = Vec::new();
+            for &op_id in &inner.expiring {
+                if let Some(record) = inner.operations.get(&op_id) {
+                    if record.state != OperationState::Pending
+                        || record
+                            .operation
+                            .deadline
+                            .is_some_and(|deadline| deadline <= now)
+                    {
+                        expired_ids.push(op_id);
+                    }
+                } else {
+                    expired_ids.push(op_id);
+                }
+            }
+            for op_id in expired_ids {
+                inner.expiring.remove(&op_id);
+                if let Some(record) = inner.operations.get_mut(&op_id) {
+                    if record.state == OperationState::Pending
                         && record
                             .operation
                             .deadline
                             .is_some_and(|deadline| deadline <= now)
-                })
-                .map(|record| {
-                    record.state = OperationState::Expired;
-                    record.notify.clone()
-                })
-                .collect::<Vec<_>>()
+                    {
+                        record.state = OperationState::Expired;
+                        notifies.push(record.notify.clone());
+                    }
+                }
+            }
+            notifies
         };
         let count = notifies.len();
         for notify in notifies {
@@ -387,49 +547,82 @@ impl InMemoryOperationStore {
         if !inner.terminal_runs.contains(run_id) {
             return Ok(0);
         }
-        let before = inner.operations.len();
-        inner
-            .operations
-            .retain(|_, record| record.operation.run_id != *run_id || !record.state.is_terminal());
-        Ok(before - inner.operations.len())
+        let Some(op_ids) = inner.by_run.remove(run_id) else {
+            return Ok(0);
+        };
+        let mut removed = 0;
+        let mut remaining = Vec::new();
+        for op_id in op_ids {
+            let is_terminal = inner
+                .operations
+                .get(&op_id)
+                .is_some_and(|record| record.state.is_terminal());
+            if is_terminal {
+                inner.operations.remove(&op_id);
+                inner.expiring.remove(&op_id);
+                removed += 1;
+            } else if inner.operations.contains_key(&op_id) {
+                remaining.push(op_id);
+            }
+        }
+        if !remaining.is_empty() {
+            inner.by_run.insert(*run_id, remaining);
+        }
+        Ok(removed)
+    }
+
+    fn try_remove_terminal_run_locked(inner: &mut OperationStoreInner, run_id: &RunId) -> bool {
+        if !inner.terminal_runs.contains(run_id) {
+            return false;
+        }
+        // Never evict an effect while its commit is executing.
+        if let Some(op_ids) = inner.by_run.get(run_id) {
+            if op_ids.iter().any(|op_id| {
+                inner
+                    .operations
+                    .get(op_id)
+                    .is_some_and(|record| !record.state.is_terminal())
+            }) {
+                return false;
+            }
+        }
+        if let Some(op_ids) = inner.by_run.remove(run_id) {
+            for op_id in op_ids {
+                inner.operations.remove(&op_id);
+                inner.expiring.remove(&op_id);
+            }
+        }
+        inner.terminal_runs.remove(run_id);
+        true
     }
 
     /// Removes records and the terminal marker. Run IDs must not be reused after eviction.
     pub fn remove_terminal_run(&self, run_id: &RunId) -> Result<bool, OperationError> {
         let mut inner = self.lock()?;
-        if !inner.terminal_runs.contains(run_id) {
+        if !Self::try_remove_terminal_run_locked(&mut inner, run_id) {
             return Ok(false);
         }
-        // Never evict an effect while its commit is executing.
-        if inner
-            .operations
-            .values()
-            .any(|record| record.operation.run_id == *run_id && !record.state.is_terminal())
-        {
-            return Ok(false);
-        }
-        inner
-            .operations
-            .retain(|_, record| record.operation.run_id != *run_id);
-        inner.terminal_runs.remove(run_id);
         inner.terminal_order.retain(|id| id != run_id);
         Ok(true)
     }
 
     pub fn prune_terminal_runs(&self, retain: usize) -> Result<usize, OperationError> {
-        let targets = {
-            let inner = self.lock()?;
-            inner
-                .terminal_order
-                .iter()
-                .take(inner.terminal_runs.len().saturating_sub(retain))
-                .copied()
-                .collect::<Vec<_>>()
-        };
-        let mut removed = 0;
-        for run_id in targets {
-            removed += usize::from(self.remove_terminal_run(&run_id)?);
+        let mut inner = self.lock()?;
+        let excess = inner.terminal_runs.len().saturating_sub(retain);
+        if excess == 0 {
+            return Ok(0);
         }
+        let mut removed = 0;
+        let mut retained =
+            VecDeque::with_capacity(inner.terminal_order.len().saturating_sub(excess));
+        while let Some(run_id) = inner.terminal_order.pop_front() {
+            if removed < excess && Self::try_remove_terminal_run_locked(&mut inner, &run_id) {
+                removed += 1;
+            } else if inner.terminal_runs.contains(&run_id) {
+                retained.push_back(run_id);
+            }
+        }
+        inner.terminal_order = retained;
         Ok(removed)
     }
 
@@ -443,6 +636,13 @@ impl InMemoryOperationStore {
             let record = Self::record_for_run(&inner, run_id, operation_id)?;
             let notify = record.notify.clone();
             inner.operations.remove(operation_id);
+            inner.expiring.remove(operation_id);
+            if let Some(op_ids) = inner.by_run.get_mut(run_id) {
+                op_ids.retain(|id| id != operation_id);
+                if op_ids.is_empty() {
+                    inner.by_run.remove(run_id);
+                }
+            }
             notify
         };
         notify.notify_waiters();
@@ -725,6 +925,35 @@ mod tests {
                 .begin_commit(&cancelled.run_id, &cancelled.id)
                 .unwrap_err(),
             OperationError::RunTerminal
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_operation_wakes_waiter_automatically_and_rejects_late_resolve() {
+        let store = InMemoryOperationStore::new();
+        let mut op = operation(OperationMode::BlockingApproval);
+        op.deadline = Some(SystemTime::now() + Duration::from_millis(20));
+        store.register(op.clone()).unwrap();
+        let wait_result =
+            tokio::time::timeout(Duration::from_millis(500), store.wait(&op.run_id, &op.id))
+                .await
+                .expect("wait must self-expire without external polling");
+        assert_eq!(wait_result, Err(OperationError::Expired));
+
+        let late_store = InMemoryOperationStore::new();
+        let mut late = operation(OperationMode::BlockingApproval);
+        late.deadline = Some(SystemTime::now() + Duration::from_millis(15));
+        late_store.register(late.clone()).unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(
+            late_store
+                .resolve(
+                    &late.run_id,
+                    &late.id,
+                    OperationDecision::Approve { data: None }
+                )
+                .unwrap_err(),
+            OperationError::Expired
         );
     }
 }

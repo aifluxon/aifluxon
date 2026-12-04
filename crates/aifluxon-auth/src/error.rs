@@ -77,27 +77,73 @@ impl Display for AuthError {
 }
 
 pub(crate) fn sanitize_secrets(message: String) -> String {
-    let mut sanitized = message;
+    let mut sanitized = redact_bearer_tokens(message);
     for needle in [
-        "Bearer ",
         "refresh_token",
         "access_token",
         "id_token",
         "code_verifier",
         "authorization_code",
     ] {
-        if sanitized.contains(needle) && needle != "Bearer " {
+        if sanitized.contains(needle) {
             sanitized = sanitized.replace(needle, "[redacted]");
         }
     }
     sanitized
 }
 
+fn redact_bearer_tokens(input: String) -> String {
+    const PREFIX: &[u8] = b"bearer ";
+    let bytes = input.as_bytes();
+    if bytes.len() <= PREFIX.len() {
+        return input;
+    }
+    let mut out: Option<String> = None;
+    let mut last_copied = 0;
+    let mut i = 0;
+    while i + PREFIX.len() <= bytes.len() {
+        if bytes[i..i + PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+            let token_start = i + PREFIX.len();
+            let mut token_end = token_start;
+            while token_end < bytes.len()
+                && !bytes[token_end].is_ascii_whitespace()
+                && !matches!(
+                    bytes[token_end],
+                    b'"' | b'\'' | b',' | b';' | b')' | b'}' | b']'
+                )
+            {
+                token_end += 1;
+            }
+            if token_end > token_start {
+                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                buf.push_str(&input[last_copied..token_start]);
+                buf.push_str("[redacted]");
+                last_copied = token_end;
+                i = token_end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[last_copied..]);
+            buf
+        }
+        None => input,
+    }
+}
+
 pub(crate) fn redact_known(message: impl Into<String>, secrets: &[&str]) -> String {
     let mut sanitized = message.into();
-    for secret in secrets {
-        let secret = secret.trim();
-        if secret.len() >= 8 {
+    let mut filtered: Vec<&str> = secrets
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| s.len() >= 8)
+        .collect();
+    filtered.sort_unstable_by_key(|s| std::cmp::Reverse(s.len()));
+    for secret in filtered {
+        if sanitized.contains(secret) {
             sanitized = sanitized.replace(secret, "[redacted]");
         }
     }
@@ -120,5 +166,12 @@ mod tests {
         let text = error.to_string();
         assert!(!text.contains("secret-token-value-1234"));
         assert!(!text.contains("Bearer secret-token-value-1234"));
+
+        let direct = AuthError::new(
+            AuthErrorKind::Network,
+            "failed Authorization: Bearer raw-unknown-token-999 while connecting",
+        );
+        assert!(!direct.to_string().contains("raw-unknown-token-999"));
+        assert!(direct.to_string().contains("Bearer [redacted]"));
     }
 }

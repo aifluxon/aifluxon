@@ -192,6 +192,9 @@ fn apply_hosted_tools(
     config: &OpenAiCompatibleConfig,
     request: &ModelTurnRequest,
 ) {
+    if !request.features.web_search && !request.features.image_generation {
+        return;
+    }
     let mut tools = body
         .get("tools")
         .and_then(Value::as_array)

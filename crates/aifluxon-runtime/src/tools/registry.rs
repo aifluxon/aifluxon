@@ -1,22 +1,59 @@
-use super::executor::{prepare_invocation, ToolExecutionError, ToolExecutor, ToolInvocation};
+use super::executor::{invocation_from_prepared, ToolExecutionError, ToolExecutor, ToolInvocation};
+use super::validation::{
+    prepare_tool_call_value_with_validator, prepare_tool_call_with_validator, CompiledToolValidator,
+};
 use aifluxon_core::{ToolDescriptor, ToolInvocationId, ToolValidationError};
-use std::collections::HashMap;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
+
+struct RegisteredToolInner {
+    descriptor: ToolDescriptor,
+    executor: Arc<dyn ToolExecutor>,
+    validator: CompiledToolValidator,
+}
 
 #[derive(Clone)]
 pub struct RegisteredTool {
-    descriptor: ToolDescriptor,
-    executor: Arc<dyn ToolExecutor>,
+    inner: Arc<RegisteredToolInner>,
 }
 
 impl RegisteredTool {
     pub fn descriptor(&self) -> &ToolDescriptor {
-        &self.descriptor
+        &self.inner.descriptor
     }
 
     pub fn executor(&self) -> Arc<dyn ToolExecutor> {
-        Arc::clone(&self.executor)
+        Arc::clone(&self.inner.executor)
+    }
+
+    pub fn prepare_invocation(
+        &self,
+        invocation_id: ToolInvocationId,
+        raw_arguments: &str,
+    ) -> Result<ToolInvocation, ToolExecutionError> {
+        let prepared = prepare_tool_call_with_validator(
+            &self.inner.descriptor,
+            &self.inner.validator,
+            raw_arguments,
+        )
+        .map_err(ToolExecutionError::Validation)?;
+        Ok(invocation_from_prepared(invocation_id, prepared))
+    }
+
+    pub fn prepare_invocation_value(
+        &self,
+        invocation_id: ToolInvocationId,
+        arguments: Value,
+    ) -> Result<ToolInvocation, ToolExecutionError> {
+        let prepared = prepare_tool_call_value_with_validator(
+            &self.inner.descriptor,
+            &self.inner.validator,
+            arguments,
+        )
+        .map_err(ToolExecutionError::Validation)?;
+        Ok(invocation_from_prepared(invocation_id, prepared))
     }
 }
 
@@ -37,9 +74,23 @@ impl fmt::Display for ToolRegistryError {
 
 impl std::error::Error for ToolRegistryError {}
 
+struct ToolRegistryInner {
+    tools: HashMap<String, RegisteredTool>,
+    sorted_descriptors: Arc<[ToolDescriptor]>,
+}
+
+impl Default for ToolRegistryInner {
+    fn default() -> Self {
+        Self {
+            tools: HashMap::new(),
+            sorted_descriptors: Arc::from([]),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct ToolRegistry {
-    tools: Mutex<HashMap<String, RegisteredTool>>,
+    inner: RwLock<ToolRegistryInner>,
 }
 
 impl ToolRegistry {
@@ -53,48 +104,95 @@ impl ToolRegistry {
         executor: Arc<dyn ToolExecutor>,
     ) -> Result<(), ToolRegistryError> {
         let name = descriptor.name.clone();
-        let mut tools = self
-            .tools
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if tools.contains_key(&name) {
-            return Err(ToolRegistryError::DuplicateToolName { name });
-        }
-        tools.insert(
-            name,
-            RegisteredTool {
+        let validator = CompiledToolValidator::compile(&descriptor.input_schema);
+        let registered = RegisteredTool {
+            inner: Arc::new(RegisteredToolInner {
                 descriptor,
                 executor,
-            },
-        );
+                validator,
+            }),
+        };
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.tools.contains_key(&name) {
+            return Err(ToolRegistryError::DuplicateToolName { name });
+        }
+        let descriptor_for_cache = registered.descriptor().clone();
+        inner.tools.insert(name, registered);
+        let mut descriptors = Vec::with_capacity(inner.sorted_descriptors.len() + 1);
+        descriptors.extend(inner.sorted_descriptors.iter().cloned());
+        let insert_at = descriptors
+            .binary_search_by(|existing| existing.name.cmp(&descriptor_for_cache.name))
+            .unwrap_or_else(|index| index);
+        descriptors.insert(insert_at, descriptor_for_cache);
+        inner.sorted_descriptors = Arc::from(descriptors);
         Ok(())
     }
 
     pub fn resolve(&self, name: &str) -> Option<RegisteredTool> {
-        self.tools
-            .lock()
+        self.inner
+            .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .tools
             .get(name)
             .cloned()
     }
 
     pub fn contains(&self, name: &str) -> bool {
-        self.tools
-            .lock()
+        self.inner
+            .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .tools
             .contains_key(name)
     }
 
     pub fn descriptors(&self) -> Vec<ToolDescriptor> {
-        let mut descriptors = self
-            .tools
-            .lock()
+        self.inner
+            .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .values()
-            .map(|registered| registered.descriptor.clone())
-            .collect::<Vec<_>>();
+            .sorted_descriptors
+            .to_vec()
+    }
+
+    pub fn descriptors_shared(&self) -> Arc<[ToolDescriptor]> {
+        Arc::clone(
+            &self
+                .inner
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .sorted_descriptors,
+        )
+    }
+
+    /// Builds a filtered view sharing precompiled validators and executors.
+    pub fn subset(&self, allowed: &[String]) -> Result<Self, String> {
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut seen = HashSet::with_capacity(allowed.len());
+        let mut tools = HashMap::with_capacity(allowed.len());
+        let mut descriptors = Vec::with_capacity(allowed.len());
+        for name in allowed {
+            if !seen.insert(name.as_str()) {
+                continue;
+            }
+            let registered = inner
+                .tools
+                .get(name)
+                .ok_or_else(|| format!("Unknown tool `{name}`."))?;
+            descriptors.push(registered.descriptor().clone());
+            tools.insert(name.clone(), registered.clone());
+        }
         descriptors.sort_by(|left, right| left.name.cmp(&right.name));
-        descriptors
+        Ok(Self {
+            inner: RwLock::new(ToolRegistryInner {
+                tools,
+                sorted_descriptors: Arc::from(descriptors),
+            }),
+        })
     }
 
     pub fn prepare_invocation(
@@ -106,7 +204,20 @@ impl ToolRegistry {
         let registered = self.resolve(name).ok_or(ToolExecutionError::Validation(
             ToolValidationError::UnknownTool,
         ))?;
-        let invocation = prepare_invocation(invocation_id, registered.descriptor(), raw_arguments)?;
+        let invocation = registered.prepare_invocation(invocation_id, raw_arguments)?;
+        Ok((invocation, registered.executor()))
+    }
+
+    pub fn prepare_invocation_value(
+        &self,
+        invocation_id: ToolInvocationId,
+        name: &str,
+        arguments: Value,
+    ) -> Result<(ToolInvocation, Arc<dyn ToolExecutor>), ToolExecutionError> {
+        let registered = self.resolve(name).ok_or(ToolExecutionError::Validation(
+            ToolValidationError::UnknownTool,
+        ))?;
+        let invocation = registered.prepare_invocation_value(invocation_id, arguments)?;
         Ok((invocation, registered.executor()))
     }
 }

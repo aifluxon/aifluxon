@@ -41,14 +41,51 @@ struct ThinkTagFilter {
     pending: String,
 }
 
+fn find_ascii_ignore_case(haystack: &str, needle_lower: &[u8]) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n_len = needle_lower.len();
+    if n_len == 0 || h.len() < n_len {
+        return None;
+    }
+    let first_lower = needle_lower[0];
+    let first_upper = first_lower.to_ascii_uppercase();
+    let limit = h.len() - n_len;
+    let mut i = 0;
+    while i <= limit {
+        let b = h[i];
+        if (b == first_lower || b == first_upper)
+            && h[i..i + n_len].eq_ignore_ascii_case(needle_lower)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 impl ThinkTagFilter {
     fn push_delta(&mut self, delta: &str) -> Vec<ThinkTagPart> {
+        if delta.is_empty() {
+            return Vec::new();
+        }
+        // Fast path: nothing buffered and no tag opener in this chunk.
+        if self.pending.is_empty() && !delta.as_bytes().contains(&b'<') {
+            return vec![ThinkTagPart {
+                kind: if self.reasoning {
+                    ThinkTagKind::Reasoning
+                } else {
+                    ThinkTagKind::Visible
+                },
+                text: delta.to_string(),
+            }];
+        }
         self.pending.push_str(delta);
         let mut output = Vec::new();
         loop {
-            let lower = self.pending.to_ascii_lowercase();
             if self.reasoning {
-                if let Some(index) = lower.find(self.close_tag) {
+                if let Some(index) =
+                    find_ascii_ignore_case(&self.pending, self.close_tag.as_bytes())
+                {
                     take_prefix(
                         &mut self.pending,
                         index,
@@ -59,7 +96,7 @@ impl ThinkTagFilter {
                     self.reasoning = false;
                     continue;
                 }
-                let keep = suffix_tag_prefix_len(&lower, &[self.close_tag]);
+                let keep = suffix_tag_prefix_len(&self.pending, &[self.close_tag]);
                 let emit_len = self.pending.len().saturating_sub(keep);
                 take_prefix(
                     &mut self.pending,
@@ -71,7 +108,9 @@ impl ThinkTagFilter {
             }
             let open_tag = ["<think>", "<thinking>"]
                 .iter()
-                .filter_map(|tag| lower.find(tag).map(|index| (index, *tag)))
+                .filter_map(|tag| {
+                    find_ascii_ignore_case(&self.pending, tag.as_bytes()).map(|index| (index, *tag))
+                })
                 .min_by_key(|(index, _)| *index);
             if let Some((index, tag)) = open_tag {
                 take_prefix(&mut self.pending, index, ThinkTagKind::Visible, &mut output);
@@ -84,7 +123,7 @@ impl ThinkTagFilter {
                 self.reasoning = true;
                 continue;
             }
-            let keep = suffix_tag_prefix_len(&lower, &["<think>", "<thinking>"]);
+            let keep = suffix_tag_prefix_len(&self.pending, &["<think>", "<thinking>"]);
             let emit_len = self.pending.len().saturating_sub(keep);
             take_prefix(
                 &mut self.pending,
@@ -121,23 +160,32 @@ fn take_prefix(
     if end == 0 {
         return;
     }
-    output.push(ThinkTagPart {
-        kind,
-        text: pending.drain(..end).collect(),
-    });
+    let text = if end == pending.len() {
+        std::mem::take(pending)
+    } else {
+        pending.drain(..end).collect()
+    };
+    output.push(ThinkTagPart { kind, text });
 }
 
 fn suffix_tag_prefix_len(text: &str, tags: &[&str]) -> usize {
-    text.char_indices()
-        .map(|(index, _)| index)
-        .chain(std::iter::once(text.len()))
-        .filter_map(|index| {
-            let suffix = &text[index..];
-            (!suffix.is_empty() && tags.iter().any(|tag| tag.starts_with(suffix)))
-                .then_some(text.len() - index)
-        })
-        .max()
-        .unwrap_or(0)
+    let max_tag = tags.iter().map(|t| t.len()).max().unwrap_or(0);
+    if max_tag <= 1 || text.is_empty() {
+        return 0;
+    }
+    let bytes = text.as_bytes();
+    let max_check = (max_tag - 1).min(bytes.len());
+    for len in (1..=max_check).rev() {
+        let suffix = &bytes[bytes.len() - len..];
+        if suffix[0] == b'<'
+            && tags
+                .iter()
+                .any(|tag| tag.len() > len && tag.as_bytes()[..len].eq_ignore_ascii_case(suffix))
+        {
+            return len;
+        }
+    }
+    0
 }
 
 pub struct ThinkTagSink {
@@ -199,13 +247,16 @@ fn emit_parts(sink: &dyn ModelEventSink, parts: Vec<ThinkTagPart>) {
 }
 
 pub fn apply_think_tags_to_turn(turn: &mut ModelTurn) {
+    if !turn.text.as_bytes().contains(&b'<') {
+        return;
+    }
     let mut filter = ThinkTagFilter {
         reasoning: false,
         close_tag: "</think>",
         pending: String::new(),
     };
-    let mut visible = String::new();
-    let mut reasoning = turn.reasoning.clone();
+    let mut visible = String::with_capacity(turn.text.len());
+    let mut reasoning = std::mem::take(&mut turn.reasoning);
     for part in filter
         .push_delta(&turn.text)
         .into_iter()

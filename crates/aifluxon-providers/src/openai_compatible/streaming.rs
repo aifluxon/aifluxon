@@ -1,10 +1,13 @@
 use super::chat_completions::ChatCompletionsTurnAssembler;
 use super::diagnostics::StreamDiagnostics;
-use super::responses::ResponsesTurnAssembler;
+use super::responses::{FastResponsesDeltaEvent, ResponsesTurnAssembler};
 use super::{OpenAiApiMode, OpenAiWireResponse};
-use crate::common::{IncrementalSseParser, SseEvent};
+use crate::common::{IncrementalSseParser, SseEventRef};
 use aifluxon_core::{ModelEventSink, ModelTurn, ProviderError};
+use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
+use std::borrow::Cow;
+use std::fmt;
 use std::sync::Arc;
 
 pub fn decode_chat_response(
@@ -176,60 +179,29 @@ impl LiveStreamDecoder {
         chunk: &[u8],
         sink: &dyn ModelEventSink,
     ) -> Result<usize, ProviderError> {
-        let events = self.parser.push(chunk);
-        self.apply_sse_events(events, sink)
-    }
-
-    fn apply_sse_events(
-        &mut self,
-        events: Vec<SseEvent>,
-        sink: &dyn ModelEventSink,
-    ) -> Result<usize, ProviderError> {
-        let mut applied = 0;
-        for event in events {
-            if self.complete {
-                break;
+        let mut applied = 0usize;
+        let mode = self.mode;
+        let chat = &mut self.chat;
+        let responses = &mut self.responses;
+        let complete = &mut self.complete;
+        let diagnostics = &mut self.diagnostics;
+        self.parser.push_with(chunk, |event| {
+            if *complete {
+                return Ok(());
             }
             if event.is_done() {
-                self.diagnostics.done();
-                self.complete = true;
-                break;
+                diagnostics.done();
+                *complete = true;
+                return Ok(());
             }
-            if !event.data.trim().is_empty() {
-                let value: Value = serde_json::from_str(&event.data).map_err(|_| {
-                    ProviderError::new(
-                        aifluxon_core::ProviderErrorCode::MalformedResponse,
-                        "PROVIDER_MALFORMED_RESPONSE: Invalid JSON in a stream event.",
-                    )
-                })?;
-                self.diagnostics.observe(&value);
-                if value.get("error").is_some_and(|error| !error.is_null())
-                    || event.event.as_deref() == Some("error")
-                {
-                    return Err(ProviderError::new(
-                        aifluxon_core::ProviderErrorCode::FinishError,
-                        "PROVIDER_FINISH_ERROR: Provider returned a stream error.",
-                    ));
-                }
-                match self.mode {
-                    OpenAiApiMode::ChatCompletions => self.chat.apply_value(&value, sink),
-                    OpenAiApiMode::Responses => {
-                        self.responses.apply_value(&value, sink)?;
-                        self.complete = matches!(
-                            value.get("type").and_then(Value::as_str),
-                            Some(
-                                "response.completed"
-                                    | "response.done"
-                                    | "response.incomplete"
-                                    | "response.failed"
-                                    | "response.cancelled"
-                            )
-                        );
-                    }
-                }
+            if event.data.trim().is_empty() {
+                return Ok(());
+            }
+            if apply_sse_event_ref(mode, chat, responses, complete, diagnostics, event, sink)? {
                 applied += 1;
             }
-        }
+            Ok(())
+        })?;
         Ok(applied)
     }
 
@@ -316,29 +288,407 @@ impl LiveStreamDecoder {
     }
 }
 
+fn apply_sse_event_ref(
+    mode: OpenAiApiMode,
+    chat: &mut ChatCompletionsTurnAssembler,
+    responses: &mut ResponsesTurnAssembler,
+    complete: &mut bool,
+    diagnostics: &mut StreamDiagnostics,
+    event: SseEventRef<'_>,
+    sink: &dyn ModelEventSink,
+) -> Result<bool, ProviderError> {
+    if !diagnostics.is_enabled() && event.event != Some("error") {
+        match mode {
+            OpenAiApiMode::ChatCompletions if !chat.has_gemini_contract() => {
+                if let Ok(fast) = serde_json::from_str::<FastChatChunk<'_>>(event.data) {
+                    if !fast.fallback {
+                        if let Some(choice) = fast.choice {
+                            chat.apply_fast_delta(
+                                choice.finish_reason.as_deref(),
+                                choice.content.as_deref(),
+                                choice
+                                    .reasoning_content
+                                    .as_deref()
+                                    .or(choice.reasoning.as_deref()),
+                                sink,
+                            );
+                        }
+                        return Ok(true);
+                    }
+                }
+            }
+            OpenAiApiMode::Responses => {
+                if let Ok(fast) = serde_json::from_str::<FastResponsesDelta<'_>>(event.data) {
+                    if !fast.fallback {
+                        if let Some(event_type) = fast.event_type.as_deref() {
+                            responses.apply_fast_delta(
+                                FastResponsesDeltaEvent {
+                                    event_type,
+                                    sequence_number: fast.sequence_number,
+                                    item_id: fast.item_id.as_deref(),
+                                    output_index: fast.output_index,
+                                    content_index: fast
+                                        .summary_index
+                                        .or(fast.content_index)
+                                        .unwrap_or(0),
+                                    delta: fast.delta.as_deref(),
+                                },
+                                sink,
+                            )?;
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let value: Value = serde_json::from_str(event.data).map_err(|_| {
+        ProviderError::new(
+            aifluxon_core::ProviderErrorCode::MalformedResponse,
+            "PROVIDER_MALFORMED_RESPONSE: Invalid JSON in a stream event.",
+        )
+    })?;
+    diagnostics.observe(&value);
+    if value.get("error").is_some_and(|error| !error.is_null()) || event.event == Some("error") {
+        return Err(ProviderError::new(
+            aifluxon_core::ProviderErrorCode::FinishError,
+            "PROVIDER_FINISH_ERROR: Provider returned a stream error.",
+        ));
+    }
+    match mode {
+        OpenAiApiMode::ChatCompletions => chat.apply_value(&value, sink),
+        OpenAiApiMode::Responses => {
+            responses.apply_value(&value, sink)?;
+            *complete = matches!(
+                value.get("type").and_then(Value::as_str),
+                Some(
+                    "response.completed"
+                        | "response.done"
+                        | "response.incomplete"
+                        | "response.failed"
+                        | "response.cancelled"
+                )
+            );
+        }
+    }
+    Ok(true)
+}
+
+struct BorrowedStr<'de>(Cow<'de, str>);
+
+impl<'de> Deserialize<'de> for BorrowedStr<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct StrVisitor;
+        impl<'de> Visitor<'de> for StrVisitor {
+            type Value = BorrowedStr<'de>;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a string")
+            }
+            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(BorrowedStr(Cow::Borrowed(v)))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(BorrowedStr(Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(BorrowedStr(Cow::Owned(v)))
+            }
+        }
+        deserializer.deserialize_str(StrVisitor)
+    }
+}
+
+#[derive(Default)]
+struct FastChatDelta<'de> {
+    content: Option<Cow<'de, str>>,
+    reasoning_content: Option<Cow<'de, str>>,
+    reasoning: Option<Cow<'de, str>>,
+    fallback: bool,
+}
+
+impl<'de> Deserialize<'de> for FastChatDelta<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct DeltaVisitor;
+        impl<'de> Visitor<'de> for DeltaVisitor {
+            type Value = FastChatDelta<'de>;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a chat delta object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = FastChatDelta::default();
+                while let Some(key) = map.next_key::<BorrowedStr<'de>>()? {
+                    match key.0.as_ref() {
+                        "content" => {
+                            out.content =
+                                map.next_value::<Option<BorrowedStr<'de>>>()?.map(|s| s.0);
+                        }
+                        "reasoning_content" => {
+                            out.reasoning_content =
+                                map.next_value::<Option<BorrowedStr<'de>>>()?.map(|s| s.0);
+                        }
+                        "reasoning" => {
+                            out.reasoning =
+                                map.next_value::<Option<BorrowedStr<'de>>>()?.map(|s| s.0);
+                        }
+                        "tool_calls" | "extra_content" | "refusal" => {
+                            if map.next_value::<Option<IgnoredAny>>()?.is_some() {
+                                out.fallback = true;
+                            }
+                        }
+                        _ => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_map(DeltaVisitor)
+    }
+}
+
+#[derive(Default)]
+struct FastChatChoice<'de> {
+    finish_reason: Option<Cow<'de, str>>,
+    content: Option<Cow<'de, str>>,
+    reasoning_content: Option<Cow<'de, str>>,
+    reasoning: Option<Cow<'de, str>>,
+    fallback: bool,
+}
+
+impl<'de> Deserialize<'de> for FastChatChoice<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ChoiceVisitor;
+        impl<'de> Visitor<'de> for ChoiceVisitor {
+            type Value = FastChatChoice<'de>;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a chat choice object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = FastChatChoice::default();
+                while let Some(key) = map.next_key::<BorrowedStr<'de>>()? {
+                    match key.0.as_ref() {
+                        "index" | "logprobs" | "native_finish_reason" => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                        "finish_reason" => {
+                            out.finish_reason =
+                                map.next_value::<Option<BorrowedStr<'de>>>()?.map(|s| s.0);
+                        }
+                        "delta" => {
+                            if let Some(delta) = map.next_value::<Option<FastChatDelta<'de>>>()? {
+                                out.content = delta.content;
+                                out.reasoning_content = delta.reasoning_content;
+                                out.reasoning = delta.reasoning;
+                                out.fallback |= delta.fallback;
+                            }
+                        }
+                        _ => {
+                            let _: IgnoredAny = map.next_value()?;
+                            out.fallback = true;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_map(ChoiceVisitor)
+    }
+}
+
+#[derive(Default)]
+struct FastChatChoices<'de> {
+    first: Option<FastChatChoice<'de>>,
+    fallback: bool,
+}
+
+impl<'de> Deserialize<'de> for FastChatChoices<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ChoicesVisitor;
+        impl<'de> Visitor<'de> for ChoicesVisitor {
+            type Value = FastChatChoices<'de>;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a choices array")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = FastChatChoices::default();
+                if let Some(first) = seq.next_element::<FastChatChoice<'de>>()? {
+                    out.fallback |= first.fallback;
+                    out.first = Some(first);
+                }
+                while seq.next_element::<IgnoredAny>()?.is_some() {
+                    out.fallback = true;
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_seq(ChoicesVisitor)
+    }
+}
+
+#[derive(Default)]
+struct FastChatChunk<'de> {
+    choice: Option<FastChatChoice<'de>>,
+    fallback: bool,
+}
+
+impl<'de> Deserialize<'de> for FastChatChunk<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ChunkVisitor;
+        impl<'de> Visitor<'de> for ChunkVisitor {
+            type Value = FastChatChunk<'de>;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a chat chunk object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = FastChatChunk::default();
+                while let Some(key) = map.next_key::<BorrowedStr<'de>>()? {
+                    match key.0.as_ref() {
+                        "id" | "object" | "created" | "model" | "system_fingerprint"
+                        | "service_tier" => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                        "usage" | "error" => {
+                            if map.next_value::<Option<IgnoredAny>>()?.is_some() {
+                                out.fallback = true;
+                            }
+                        }
+                        "choices" => {
+                            if let Some(choices) =
+                                map.next_value::<Option<FastChatChoices<'de>>>()?
+                            {
+                                out.fallback |= choices.fallback;
+                                out.choice = choices.first;
+                            }
+                        }
+                        _ => {
+                            let _: IgnoredAny = map.next_value()?;
+                            out.fallback = true;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_map(ChunkVisitor)
+    }
+}
+
+#[derive(Default)]
+struct FastResponsesDelta<'de> {
+    event_type: Option<Cow<'de, str>>,
+    sequence_number: Option<u64>,
+    item_id: Option<Cow<'de, str>>,
+    output_index: Option<u64>,
+    content_index: Option<u64>,
+    summary_index: Option<u64>,
+    delta: Option<Cow<'de, str>>,
+    fallback: bool,
+}
+
+impl<'de> Deserialize<'de> for FastResponsesDelta<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ResponsesVisitor;
+        impl<'de> Visitor<'de> for ResponsesVisitor {
+            type Value = FastResponsesDelta<'de>;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a responses delta object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = FastResponsesDelta::default();
+                while let Some(key) = map.next_key::<BorrowedStr<'de>>()? {
+                    match key.0.as_ref() {
+                        "type" => {
+                            let value = map.next_value::<Option<BorrowedStr<'de>>>()?.map(|s| s.0);
+                            if !matches!(
+                                value.as_deref(),
+                                Some(
+                                    "response.output_text.delta"
+                                        | "response.refusal.delta"
+                                        | "response.reasoning_text.delta"
+                                        | "response.reasoning_summary_text.delta"
+                                        | "response.function_call_arguments.delta"
+                                )
+                            ) {
+                                out.fallback = true;
+                            }
+                            out.event_type = value;
+                        }
+                        "sequence_number" => {
+                            out.sequence_number = map.next_value()?;
+                        }
+                        "item_id" => {
+                            out.item_id =
+                                map.next_value::<Option<BorrowedStr<'de>>>()?.map(|s| s.0);
+                        }
+                        "output_index" => {
+                            out.output_index = map.next_value()?;
+                        }
+                        "content_index" => {
+                            out.content_index = map.next_value()?;
+                        }
+                        "summary_index" => {
+                            out.summary_index = map.next_value()?;
+                        }
+                        "delta" => {
+                            out.delta = map.next_value::<Option<BorrowedStr<'de>>>()?.map(|s| s.0);
+                        }
+                        "logprobs" | "obfuscation" => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                        "usage" | "error" => {
+                            if map.next_value::<Option<IgnoredAny>>()?.is_some() {
+                                out.fallback = true;
+                            }
+                        }
+                        _ => {
+                            let _: IgnoredAny = map.next_value()?;
+                            out.fallback = true;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_map(ResponsesVisitor)
+    }
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &[u8]) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 fn detect_sse(content_type: &Option<String>, bytes: &[u8]) -> Option<bool> {
     if content_type
         .as_deref()
-        .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"))
+        .is_some_and(|value| contains_ascii_ignore_case(value, b"text/event-stream"))
     {
         return Some(true);
     }
-    let start = String::from_utf8_lossy(bytes);
-    let start = start.trim_start_matches('\u{feff}').trim_start();
-    if start.is_empty() {
+    let mut slice = bytes;
+    if slice.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        slice = &slice[3..];
+    } else if !slice.is_empty() && slice.len() < 3 && [0xEF, 0xBB, 0xBF].starts_with(slice) {
         return None;
     }
-    if start.starts_with(':')
-        || start.starts_with("data:")
-        || start.starts_with("event:")
-        || start.starts_with("id:")
-    {
-        return Some(true);
-    }
-    if start.starts_with('{') {
+    let start_idx = slice.iter().position(|byte| !byte.is_ascii_whitespace())?;
+    let start = &slice[start_idx..];
+    if start[0] == b'{' || start[0] == b'[' {
         return Some(false);
     }
-    None
+    const SSE_PREFIXES: &[&[u8]] = &[b":", b"data:", b"event:", b"id:", b"retry:"];
+    if SSE_PREFIXES.iter().any(|prefix| start.starts_with(prefix)) {
+        return Some(true);
+    }
+    if SSE_PREFIXES.iter().any(|prefix| prefix.starts_with(start)) {
+        return None;
+    }
+    Some(false)
 }
 
 #[cfg(test)]
@@ -413,5 +763,37 @@ mod live_tests {
         assert_eq!(turn.reasoning, "plan");
         assert_eq!(turn.text, "answer");
         assert_eq!(turn.opaque["reasoning_content"], "plan");
+    }
+
+    #[test]
+    fn fast_path_handles_escaped_strings_and_falls_back_for_usage_and_errors() {
+        let sink = Arc::new(RecordingSink::default());
+        let mut decoder = LiveStreamDecoder::new(
+            OpenAiApiMode::ChatCompletions,
+            false,
+            Some("text/event-stream".to_string()),
+        );
+        let payload = concat!(
+            "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\\\"b\\nc\"},\"finish_reason\":null}],\"usage\":null}\n\n",
+            "data: {\"id\":\"2\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"total_tokens\":9}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        decoder.push(payload.as_bytes(), sink.as_ref()).unwrap();
+        let turn = decoder.finish(sink.as_ref()).unwrap();
+        assert_eq!(turn.text, "a\"b\nc");
+        assert_eq!(turn.usage.as_ref().unwrap()["total_tokens"], 9);
+
+        let mut err_decoder = LiveStreamDecoder::new(
+            OpenAiApiMode::ChatCompletions,
+            false,
+            Some("text/event-stream".to_string()),
+        );
+        let err = err_decoder
+            .push(
+                b"data: {\"error\":{\"message\":\"boom\"}}\n\n",
+                sink.as_ref(),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, aifluxon_core::ProviderErrorCode::FinishError);
     }
 }

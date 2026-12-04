@@ -3,15 +3,16 @@
 use crate::budget::AgentBudgetExceeded;
 use crate::continuation::{apply_continuation, ContinuationCounts};
 use crate::{
-    can_run_tool_calls_in_parallel, ParallelToolCall, RunTable, ToolDecision, ToolExecutionContext,
-    ToolExecutionError, ToolPolicy, ToolPolicyInput, ToolRegistry, ToolResult,
+    can_run_tool_calls_in_parallel, ParallelToolCall, RegisteredTool, RunTable, RunTableError,
+    ToolDecision, ToolExecutionContext, ToolExecutionError, ToolPolicy, ToolPolicyInput,
+    ToolRegistry, ToolResult,
 };
 use aifluxon_core::{
     ContentPart, ExecutionAuthority, Message, MessageRole, ModelEventSink, ModelProvider,
     ModelTurn, ModelTurnRequest, NoopModelEventSink, OperationDecision, OperationId, OperationMode,
-    ProviderError, ProviderTerminal, RunEvent, ToolCall, ToolInvocationId,
+    ProviderError, ProviderTerminal, RunEvent, RunState, ToolCall, ToolInvocationId,
 };
-use futures_util::future::join_all;
+use futures_util::future::try_join_all;
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -59,35 +60,41 @@ impl AgentCoordinator {
 
     fn handle_model_terminal(&self, turn: &ModelTurn) -> Result<(), ProviderError> {
         if turn.terminal == ProviderTerminal::Cancelled {
-            self.run_table
-                .cancel(&self.run_id)
-                .map_err(|error| ProviderError::message(error.message()))?;
+            match self.run_table.cancel(&self.run_id) {
+                Ok(_) => {}
+                Err(RunTableError::RunTerminal)
+                    if self.run_table.state(&self.run_id).ok() == Some(RunState::Cancelled) => {}
+                Err(error) => return Err(ProviderError::message(error.message())),
+            }
         }
         let result = validate_terminal(turn);
-        tracing::info!(
-            category = "agent",
-            component = "agent.runtime",
-            event_code = "MODEL_TURN_DECISION",
-            run_id = self.run_id.hyphenated().as_str(),
-            model_round = self.model_rounds(),
-            tool_call_count = turn.tool_calls.len(),
-            outcome = if result.is_ok() {
-                "validated"
-            } else {
-                "rejected"
-            },
-            next_action = if result.is_err() {
-                "fail_or_cancel"
-            } else {
-                match turn.terminal {
-                    ProviderTerminal::Stop => "complete_response",
-                    ProviderTerminal::ToolCalls => "execute_tools",
-                    ProviderTerminal::Continue(_) => "continue_model",
-                    _ => "fail_or_cancel",
-                }
-            },
-            "Runtime settled the provider terminal state"
-        );
+        if tracing::enabled!(tracing::Level::INFO) {
+            let run_id = self.run_id.hyphenated();
+            tracing::info!(
+                category = "agent",
+                component = "agent.runtime",
+                event_code = "MODEL_TURN_DECISION",
+                run_id = run_id.as_str(),
+                model_round = self.model_rounds(),
+                tool_call_count = turn.tool_calls.len(),
+                outcome = if result.is_ok() {
+                    "validated"
+                } else {
+                    "rejected"
+                },
+                next_action = if result.is_err() {
+                    "fail_or_cancel"
+                } else {
+                    match turn.terminal {
+                        ProviderTerminal::Stop => "complete_response",
+                        ProviderTerminal::ToolCalls => "execute_tools",
+                        ProviderTerminal::Continue(_) => "continue_model",
+                        _ => "fail_or_cancel",
+                    }
+                },
+                "Runtime settled the provider terminal state"
+            );
+        }
         result
     }
 
@@ -149,19 +156,29 @@ impl AgentCoordinator {
         execute: impl Fn(&ToolCall) -> Value + Send + Sync,
     ) -> Result<ModelTurn, ProviderError> {
         let sink: Arc<dyn ModelEventSink> = Arc::new(NoopModelEventSink);
+        let cancellation = self
+            .run_table
+            .cancellation_token(&self.run_id)
+            .map_err(|error| ProviderError::message(error.message()))?;
         let mut continuations = ContinuationCounts::for_limits(
             self.run_table
                 .limits(&self.run_id)
                 .map_err(|error| ProviderError::message(error.message()))?,
         );
         loop {
+            if cancellation.is_cancelled() {
+                return Err(ProviderError::cancelled());
+            }
             self.consume_model_round().map_err(|error| {
                 ProviderError::new(
                     aifluxon_core::ProviderErrorCode::BudgetExceeded,
                     format!("Agent loop budget exceeded: {:?}", error.kind),
                 )
             })?;
-            let turn = provider.next_turn(request.clone(), sink.clone()).await?;
+            let turn = tokio::select! {
+                _ = cancellation.cancelled() => return Err(ProviderError::cancelled()),
+                result = provider.next_turn(request.clone(), sink.clone()) => result?,
+            };
             self.handle_model_terminal(&turn)?;
             request.opaque_state = Some(turn.opaque.clone());
             if let Some(reason) = turn.terminal.continuation_reason() {
@@ -179,6 +196,9 @@ impl AgentCoordinator {
             continuations.reset_incomplete();
             request.messages.push(assistant_message(&turn));
             for call in &turn.tool_calls {
+                if cancellation.is_cancelled() {
+                    return Err(ProviderError::cancelled());
+                }
                 self.consume_tool_invocation().map_err(|error| {
                     ProviderError::new(
                         aifluxon_core::ProviderErrorCode::BudgetExceeded,
@@ -245,51 +265,51 @@ impl AgentCoordinator {
             request.messages.push(assistant_message(&turn));
             let resolved = turn
                 .tool_calls
-                .iter()
-                .map(|call| {
-                    tools
-                        .resolve(&call.name)
-                        .map(|registered| (call, registered))
-                        .ok_or_else(|| {
-                            ProviderError::message(format!(
-                                "Provider requested unregistered tool `{}`.",
-                                call.name
-                            ))
-                        })
+                .into_iter()
+                .map(|call| match tools.resolve(&call.name) {
+                    Some(registered) => Ok((call, registered)),
+                    None => Err(ProviderError::message(format!(
+                        "Provider requested unregistered tool `{}`.",
+                        call.name
+                    ))),
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let parallel = can_run_tool_calls_in_parallel(
-                &resolved
-                    .iter()
-                    .map(|(_, registered)| ParallelToolCall {
-                        descriptor: registered.descriptor(),
-                    })
-                    .collect::<Vec<_>>(),
-            );
+            let parallel = resolved.len() > 1
+                && can_run_tool_calls_in_parallel(
+                    &resolved
+                        .iter()
+                        .map(|(_, registered)| ParallelToolCall {
+                            descriptor: registered.descriptor(),
+                        })
+                        .collect::<Vec<_>>(),
+                );
 
             let results = if parallel {
-                join_all(turn.tool_calls.iter().cloned().map(|call| {
+                try_join_all(resolved.into_iter().map(|(call, registered)| {
                     let coordinator = self.clone();
-                    let tools = tools.clone();
                     let policy = policy.clone();
                     let authority = authority.clone();
                     let cancellation = cancellation.clone();
                     async move {
                         coordinator
-                            .execute_registered_tool(call, tools, policy, authority, cancellation)
+                            .execute_registered_tool_resolved(
+                                call,
+                                registered,
+                                policy,
+                                authority,
+                                cancellation,
+                            )
                             .await
                     }
                 }))
-                .await
-                .into_iter()
-                .collect::<Result<Vec<_>, _>>()?
+                .await?
             } else {
-                let mut results = Vec::with_capacity(turn.tool_calls.len());
-                for call in turn.tool_calls.iter().cloned() {
+                let mut results = Vec::with_capacity(resolved.len());
+                for (call, registered) in resolved {
                     results.push(
-                        self.execute_registered_tool(
+                        self.execute_registered_tool_resolved(
                             call,
-                            tools.clone(),
+                            registered,
                             policy.clone(),
                             authority.clone(),
                             cancellation.clone(),
@@ -311,6 +331,24 @@ impl AgentCoordinator {
         authority: ExecutionAuthority,
         cancellation: crate::RunCancellationToken,
     ) -> Result<Message, ProviderError> {
+        let registered = tools.resolve(&call.name).ok_or_else(|| {
+            ProviderError::message(format!(
+                "Provider requested unregistered tool `{}`.",
+                call.name
+            ))
+        })?;
+        self.execute_registered_tool_resolved(call, registered, policy, authority, cancellation)
+            .await
+    }
+
+    async fn execute_registered_tool_resolved(
+        &self,
+        call: ToolCall,
+        registered: RegisteredTool,
+        policy: Arc<dyn ToolPolicy>,
+        authority: ExecutionAuthority,
+        cancellation: crate::RunCancellationToken,
+    ) -> Result<Message, ProviderError> {
         self.consume_tool_invocation().map_err(|error| {
             ProviderError::new(
                 aifluxon_core::ProviderErrorCode::BudgetExceeded,
@@ -328,20 +366,15 @@ impl AgentCoordinator {
             crate::ToolClaimOutcome::Cached(result) => return Ok(tool_message(&call, result)),
             crate::ToolClaimOutcome::Reserved(claim) => claim,
         };
-        let raw_arguments = serde_json::to_string(&call.arguments).map_err(|error| {
-            ProviderError::message(format!("Tool arguments are invalid: {error}"))
-        })?;
-        let (invocation, executor) =
-            match tools.prepare_invocation(call.id, &call.name, &raw_arguments) {
-                Ok(prepared) => prepared,
-                Err(ToolExecutionError::Validation(error)) if error.is_argument_validation() => {
-                    return self.finish_argument_validation(&call, error);
-                }
-                Err(error) => return Err(ProviderError::message(error.message())),
-            };
-        let registered = tools
-            .resolve(&call.name)
-            .ok_or_else(|| ProviderError::message("Tool disappeared during execution."))?;
+        let invocation = match registered.prepare_invocation_value(call.id, call.arguments.clone())
+        {
+            Ok(prepared) => prepared,
+            Err(ToolExecutionError::Validation(error)) if error.is_argument_validation() => {
+                return self.finish_argument_validation(&call, error);
+            }
+            Err(error) => return Err(ProviderError::message(error.message())),
+        };
+        let executor = registered.executor();
         let facts = policy
             .resolve_facts(registered.descriptor(), &invocation, &authority)
             .map_err(ProviderError::message)?;
@@ -366,8 +399,14 @@ impl AgentCoordinator {
                     .operations()
                     .register(operation.clone())
                     .map_err(|error| ProviderError::message(error.message()))?;
+                let mut guard = PendingOperationGuard {
+                    table: &self.run_table,
+                    run_id: self.run_id,
+                    operation_id: operation.id,
+                    active: true,
+                };
                 self.run_table
-                    .set_state(&self.run_id, aifluxon_core::RunState::AwaitingOperation)
+                    .set_state(&self.run_id, RunState::AwaitingOperation)
                     .map_err(|error| ProviderError::message(error.message()))?;
                 self.run_table
                     .emit(
@@ -383,24 +422,36 @@ impl AgentCoordinator {
                         .operations()
                         .wait(&self.run_id, &operation.id)
                         .await
-                        .map_err(operation_provider_error)?,
+                        .map_err(operation_provider_error),
                     OperationMode::DeferredCommit => self
                         .run_table
                         .operations()
                         .wait_for_commit_or_reject(&self.run_id, &operation.id)
                         .await
-                        .map_err(operation_provider_error)?,
+                        .map_err(operation_provider_error),
                 };
+                guard.active = false;
+                let host_decision = host_decision?;
+                let still_waiting = self
+                    .run_table
+                    .operations()
+                    .has_pending_operations(&self.run_id)
+                    .map_err(|error| ProviderError::message(error.message()))?;
                 match host_decision {
-                    OperationDecision::Approve { .. } => self
-                        .run_table
-                        .set_state(&self.run_id, aifluxon_core::RunState::Running)
-                        .map(|_| approved_operation = Some((operation.id, mode)))
-                        .map_err(|error| ProviderError::message(error.message()))?,
+                    OperationDecision::Approve { .. } => {
+                        if !still_waiting {
+                            self.run_table
+                                .set_state(&self.run_id, RunState::Running)
+                                .map_err(|error| ProviderError::message(error.message()))?;
+                        }
+                        approved_operation = Some((operation.id, mode));
+                    }
                     OperationDecision::Reject { reason } => {
-                        self.run_table
-                            .set_state(&self.run_id, aifluxon_core::RunState::Running)
-                            .map_err(|error| ProviderError::message(error.message()))?;
+                        if !still_waiting {
+                            self.run_table
+                                .set_state(&self.run_id, RunState::Running)
+                                .map_err(|error| ProviderError::message(error.message()))?;
+                        }
                         return Ok(tool_message(
                             &call,
                             ToolResult::from_value(serde_json::json!({
@@ -423,6 +474,15 @@ impl AgentCoordinator {
             )
             .map_err(|error| ProviderError::message(error.message()))?;
         if cancellation.is_cancelled() {
+            if let Some((operation_id, mode)) = approved_operation {
+                let _ = finish_host_operation(
+                    &self.run_table,
+                    &self.run_id,
+                    operation_id,
+                    mode,
+                    Err("Run was cancelled.".to_string()),
+                );
+            }
             return Err(ProviderError::cancelled());
         }
         claim.start();
@@ -495,6 +555,24 @@ impl AgentCoordinator {
     }
 }
 
+struct PendingOperationGuard<'a> {
+    table: &'a RunTable,
+    run_id: aifluxon_core::RunId,
+    operation_id: OperationId,
+    active: bool,
+}
+
+impl Drop for PendingOperationGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self
+                .table
+                .operations()
+                .remove(&self.run_id, &self.operation_id);
+        }
+    }
+}
+
 fn operation_provider_error(error: crate::OperationError) -> ProviderError {
     if error == crate::OperationError::Cancelled {
         ProviderError::cancelled()
@@ -548,14 +626,28 @@ fn validate_terminal(turn: &ModelTurn) -> Result<(), ProviderError> {
             ));
         }
     }
-    let mut ids = std::collections::HashSet::new();
-    let mut wire_ids = std::collections::HashSet::new();
-    for call in &turn.tool_calls {
+    if turn.tool_calls.len() == 1 {
+        let call = &turn.tool_calls[0];
         if call.name.trim().is_empty()
             || !call.arguments.is_object()
-            || call.wire_call_id().trim().is_empty()
+            || call.wire_call_id_cow().trim().is_empty()
+        {
+            return Err(ProviderError::new(
+                aifluxon_core::ProviderErrorCode::InvalidToolCall,
+                "PROVIDER_INVALID_TOOL_CALL: Tool calls must have a name, object arguments, and unique identifiers.",
+            ));
+        }
+        return Ok(());
+    }
+    let mut ids = std::collections::HashSet::with_capacity(turn.tool_calls.len());
+    let mut wire_ids = std::collections::HashSet::with_capacity(turn.tool_calls.len());
+    for call in &turn.tool_calls {
+        let wire_id = call.wire_call_id_cow();
+        if call.name.trim().is_empty()
+            || !call.arguments.is_object()
+            || wire_id.trim().is_empty()
             || !ids.insert(call.id)
-            || !wire_ids.insert(call.wire_call_id())
+            || !wire_ids.insert(wire_id)
         {
             return Err(ProviderError::new(aifluxon_core::ProviderErrorCode::InvalidToolCall,
                 "PROVIDER_INVALID_TOOL_CALL: Tool calls must have a name, object arguments, and unique identifiers.",
@@ -1068,5 +1160,122 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn parallel_tool_failure_does_not_deadlock_on_sibling_approval_wait() {
+        struct FailingTool;
+        #[async_trait::async_trait]
+        impl crate::ToolExecutor for FailingTool {
+            async fn execute(
+                &self,
+                _: crate::ToolInvocation,
+                _: ToolExecutionContext,
+            ) -> Result<ToolResult, ToolExecutionError> {
+                tokio::task::yield_now().await;
+                Err(ToolExecutionError::Failed("sibling failed".to_string()))
+            }
+        }
+        struct OkTool;
+        #[async_trait::async_trait]
+        impl crate::ToolExecutor for OkTool {
+            async fn execute(
+                &self,
+                _: crate::ToolInvocation,
+                _: ToolExecutionContext,
+            ) -> Result<ToolResult, ToolExecutionError> {
+                Ok(ToolResult::from_value(serde_json::json!({ "ok": true })))
+            }
+        }
+        struct ApprovalForSecondTool;
+        impl ToolPolicy for ApprovalForSecondTool {
+            fn evaluate(&self, input: &ToolPolicyInput<'_>) -> ToolDecision {
+                if input.descriptor.name == "slow_approval" {
+                    ToolDecision::RequireApproval {
+                        operation: aifluxon_core::PendingOperationDraft {
+                            invocation_id: Some(input.invocation.id),
+                            effect: input.descriptor.effect,
+                            mode: OperationMode::BlockingApproval,
+                            summary: "wait forever unless cancelled".to_string(),
+                            payload: Value::Null,
+                            deadline: None,
+                        },
+                    }
+                } else {
+                    ToolDecision::Allow
+                }
+            }
+        }
+
+        let coordinator = AgentCoordinator::new();
+        let tools = Arc::new(ToolRegistry::new());
+        for (name, exec) in [
+            (
+                "fast_fail",
+                Arc::new(FailingTool) as Arc<dyn crate::ToolExecutor>,
+            ),
+            (
+                "slow_approval",
+                Arc::new(OkTool) as Arc<dyn crate::ToolExecutor>,
+            ),
+        ] {
+            tools
+                .register(
+                    aifluxon_core::ToolDescriptor {
+                        name: name.to_string(),
+                        description: name.to_string(),
+                        input_schema: serde_json::json!({ "type": "object" }),
+                        effect: aifluxon_core::ToolEffect::PureRead,
+                        required_capabilities: vec![],
+                        parallel_safe: true,
+                    },
+                    exec,
+                )
+                .unwrap();
+        }
+        let provider = Arc::new(TerminalProvider(ModelTurn {
+            text: String::new(),
+            reasoning: String::new(),
+            tool_calls: vec![
+                ToolCall {
+                    id: ToolInvocationId::new(),
+                    name: "slow_approval".to_string(),
+                    arguments: serde_json::json!({}),
+                    provider_call_id: Some("call-slow".to_string()),
+                },
+                ToolCall {
+                    id: ToolInvocationId::new(),
+                    name: "fast_fail".to_string(),
+                    arguments: serde_json::json!({}),
+                    provider_call_id: Some("call-fail".to_string()),
+                },
+            ],
+            usage: None,
+            terminal: ProviderTerminal::ToolCalls,
+            opaque: Value::Null,
+        }));
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            coordinator.run_registered_model_tool_loop(
+                provider,
+                tools,
+                Arc::new(ApprovalForSecondTool),
+                ExecutionAuthority {
+                    permission_mode: aifluxon_core::PermissionMode::Default,
+                    filesystem_scope: aifluxon_core::AgentFilesystemScope::Isolated,
+                    capabilities: Default::default(),
+                },
+                continuation_request(),
+                Arc::new(NoopModelEventSink),
+            ),
+        )
+        .await
+        .expect("parallel tool failure must not deadlock waiting for sibling approval");
+        assert!(result.is_err());
+        // Orphaned approval op was cleaned up, so run can cleanly transition to Failed.
+        coordinator
+            .run_table
+            .finish_failed(&coordinator.run_id, "failed")
+            .unwrap();
     }
 }

@@ -1,5 +1,4 @@
 use super::chat_completions::{finished_tool_calls, image_is_file_id, usage_value};
-use super::tools::descriptor_to_openai_tool;
 use crate::common::{reconcile_terminal_text, TextDeltaReconciler, ToolCallAssembler};
 use aifluxon_core::{
     ContentPart, ContinuationReason, Message, MessageRole, ModelEventSink, ModelTurn,
@@ -39,12 +38,15 @@ pub fn build_responses_body(request: &ModelTurnRequest) -> Value {
                 .tools
                 .iter()
                 .map(|descriptor| {
-                    let function = descriptor_to_openai_tool(descriptor);
+                    let mut parameters = descriptor.input_schema.clone();
+                    if let Some(object) = parameters.as_object_mut() {
+                        object.entry("type").or_insert_with(|| json!("object"));
+                    }
                     json!({
                         "type": "function",
-                        "name": function["function"]["name"],
-                        "description": function["function"]["description"],
-                        "parameters": function["function"]["parameters"],
+                        "name": descriptor.name,
+                        "description": descriptor.description,
+                        "parameters": parameters,
                     })
                 })
                 .collect(),
@@ -378,12 +380,15 @@ pub struct ReasoningPartState {
 }
 
 impl ReasoningPartState {
-    fn push(&mut self, delta: &str, allow_cumulative: bool) -> Option<String> {
-        self.inner.push_compatible(delta, false, allow_cumulative)
+    fn push<'a>(&mut self, delta: &'a str, allow_cumulative: bool) -> Option<&'a str> {
+        self.inner
+            .push_compatible_slice(delta, false, allow_cumulative)
     }
 
-    fn complete(&mut self, text: &str) -> Result<Option<String>, ProviderError> {
-        self.inner.complete(text).map_err(ProviderError::message)
+    fn complete<'a>(&mut self, text: &'a str) -> Result<Option<&'a str>, ProviderError> {
+        self.inner
+            .complete_slice(text)
+            .map_err(ProviderError::message)
     }
 }
 
@@ -393,18 +398,22 @@ pub struct OutputPartState {
 }
 
 impl OutputPartState {
-    fn push(&mut self, delta: &str, allow_cumulative: bool) -> Option<String> {
-        self.inner.push_compatible(delta, false, allow_cumulative)
+    fn push<'a>(&mut self, delta: &'a str, allow_cumulative: bool) -> Option<&'a str> {
+        self.inner
+            .push_compatible_slice(delta, false, allow_cumulative)
     }
 
-    fn complete(&mut self, text: &str) -> Result<Option<String>, ProviderError> {
-        self.inner.complete(text).map_err(ProviderError::message)
+    fn complete<'a>(&mut self, text: &'a str) -> Result<Option<&'a str>, ProviderError> {
+        self.inner
+            .complete_slice(text)
+            .map_err(ProviderError::message)
     }
 }
 
 #[derive(Default)]
 pub struct ReplayState {
     items: Vec<Value>,
+    index_by_key: HashMap<String, usize>,
 }
 
 impl ReplayState {
@@ -415,15 +424,112 @@ impl ReplayState {
             }
             return;
         };
-        if let Some(existing) = self
-            .items
-            .iter_mut()
-            .find(|existing| replay_item_key(existing).as_deref() == Some(key.as_str()))
-        {
-            *existing = item.clone();
+        if let Some(&idx) = self.index_by_key.get(&key) {
+            self.items[idx] = item.clone();
         } else {
+            let idx = self.items.len();
             self.items.push(item.clone());
+            self.index_by_key.insert(key, idx);
         }
+    }
+}
+
+enum TextPartKey {
+    Item {
+        item_id: String,
+        content_index: u64,
+    },
+    Output {
+        output_index: u64,
+        content_index: u64,
+    },
+}
+
+impl TextPartKey {
+    fn matches(&self, item_id: Option<&str>, output_index: u64, content_index: u64) -> bool {
+        match (self, item_id) {
+            (
+                Self::Item {
+                    item_id: existing,
+                    content_index: existing_ci,
+                },
+                Some(incoming),
+            ) => *existing_ci == content_index && existing == incoming,
+            (
+                Self::Output {
+                    output_index: existing_oi,
+                    content_index: existing_ci,
+                },
+                None,
+            ) => *existing_oi == output_index && *existing_ci == content_index,
+            _ => false,
+        }
+    }
+
+    fn from_parts(item_id: Option<&str>, output_index: u64, content_index: u64) -> Self {
+        match item_id {
+            Some(item_id) => Self::Item {
+                item_id: item_id.to_string(),
+                content_index,
+            },
+            None => Self::Output {
+                output_index,
+                content_index,
+            },
+        }
+    }
+}
+
+struct PartMap<T> {
+    entries: Vec<(TextPartKey, T)>,
+}
+
+impl<T> Default for PartMap<T> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<T: Default> PartMap<T> {
+    fn entry_for(&mut self, value: &Value) -> &mut T {
+        let item_id = value.get("item_id").and_then(Value::as_str);
+        let output_index = if item_id.is_none() {
+            value
+                .get("output_index")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let content_index = value
+            .get("summary_index")
+            .or_else(|| value.get("content_index"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        self.entry_for_parts(item_id, output_index, content_index)
+    }
+
+    fn entry_for_parts(
+        &mut self,
+        item_id: Option<&str>,
+        output_index: u64,
+        content_index: u64,
+    ) -> &mut T {
+        let normalized_output_index = if item_id.is_none() { output_index } else { 0 };
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .rposition(|(key, _)| key.matches(item_id, normalized_output_index, content_index))
+        {
+            return &mut self.entries[pos].1;
+        }
+        self.entries.push((
+            TextPartKey::from_parts(item_id, normalized_output_index, content_index),
+            T::default(),
+        ));
+        &mut self.entries.last_mut().expect("just pushed").1
     }
 }
 
@@ -496,9 +602,9 @@ pub struct ResponsesTurnAssembler {
 pub struct ResponsesTurnState {
     last_sequence_number: Option<u64>,
     seen_event_keys: HashSet<String>,
-    reasoning_parts: HashMap<String, ReasoningPartState>,
-    reasoning_summary_parts: HashMap<String, ReasoningPartState>,
-    output_parts: HashMap<String, OutputPartState>,
+    reasoning_parts: PartMap<ReasoningPartState>,
+    reasoning_summary_parts: PartMap<ReasoningPartState>,
+    output_parts: PartMap<OutputPartState>,
     tools: ToolCallAssembler,
     replay: ReplayState,
     artifacts: GeneratedArtifactState,
@@ -520,9 +626,9 @@ impl ResponsesTurnAssembler {
             state: ResponsesTurnState {
                 last_sequence_number: None,
                 seen_event_keys: HashSet::new(),
-                reasoning_parts: HashMap::new(),
-                reasoning_summary_parts: HashMap::new(),
-                output_parts: HashMap::new(),
+                reasoning_parts: PartMap::default(),
+                reasoning_summary_parts: PartMap::default(),
+                output_parts: PartMap::default(),
                 tools: ToolCallAssembler::default(),
                 replay: ReplayState::default(),
                 artifacts: GeneratedArtifactState::default(),
@@ -669,20 +775,20 @@ impl ResponsesTurnAssembler {
                 if let (Some(index), Some(delta)) =
                     (output_index, value.get("delta").and_then(Value::as_str))
                 {
-                    self.state.tools.apply_chat_delta(
-                        &json!({ "index": index, "function": { "arguments": delta } }),
-                        index,
-                        false,
-                    );
+                    self.state
+                        .tools
+                        .append_responses_arguments(index as u64, delta);
                 }
             }
             Some("response.function_call_arguments.done") => {
                 if let (Some(index), Some(arguments)) =
                     (output_index, value.get("arguments").and_then(Value::as_str))
                 {
-                    self.state.tools.apply_chat_delta(
-                        &json!({ "index": index, "function": { "arguments": arguments } }),
-                        index,
+                    self.state.tools.upsert_responses_call(
+                        index as u64,
+                        None,
+                        None,
+                        Some(arguments),
                         true,
                     );
                 }
@@ -707,14 +813,14 @@ impl ResponsesTurnAssembler {
     }
 
     pub fn finish_checked(self) -> Result<ModelTurn, ProviderError> {
-        if self.state.terminal == Some(ResponsesTerminalStatus::Completed) {
-            self.state.tools.validate()?;
-        }
-        let turn = self.finish()?;
-        Ok(turn)
+        self.finish_inner(true)
     }
 
     pub fn finish(self) -> Result<ModelTurn, ProviderError> {
+        self.finish_inner(false)
+    }
+
+    fn finish_inner(self, validate_tools: bool) -> Result<ModelTurn, ProviderError> {
         match self.state.terminal {
             Some(ResponsesTerminalStatus::Completed) => {}
             Some(ResponsesTerminalStatus::Incomplete) => {
@@ -742,7 +848,11 @@ impl ResponsesTurnAssembler {
         }
 
         let observed_tool_calls = self.state.tools.observed_call_count();
-        let tool_calls = finished_tool_calls(self.state.tools);
+        let tool_calls = if validate_tools {
+            self.state.tools.validate_and_finish()?
+        } else {
+            finished_tool_calls(self.state.tools)
+        };
         let generated_images = self
             .state
             .artifacts
@@ -791,19 +901,104 @@ impl ResponsesTurnAssembler {
             }),
         })
     }
+}
+
+pub(super) struct FastResponsesDeltaEvent<'a> {
+    pub event_type: &'a str,
+    pub sequence_number: Option<u64>,
+    pub item_id: Option<&'a str>,
+    pub output_index: Option<u64>,
+    pub content_index: u64,
+    pub delta: Option<&'a str>,
+}
+
+impl ResponsesTurnAssembler {
+    pub(super) fn apply_fast_delta(
+        &mut self,
+        event: FastResponsesDeltaEvent<'_>,
+        sink: &dyn ModelEventSink,
+    ) -> Result<(), ProviderError> {
+        if let Some(sequence) = event.sequence_number {
+            if !self.accept_sequence_number(sequence)? {
+                return Ok(());
+            }
+        }
+        let Some(delta) = event.delta else {
+            return Ok(());
+        };
+        let allow = self.allow_cumulative_delta;
+        match event.event_type {
+            "response.output_text.delta" | "response.refusal.delta" => {
+                if let Some(emitted) = self
+                    .state
+                    .output_parts
+                    .entry_for_parts(
+                        event.item_id,
+                        event.output_index.unwrap_or(0),
+                        event.content_index,
+                    )
+                    .push(delta, allow)
+                {
+                    self.state.text.push_str(emitted);
+                    sink.on_text_delta(emitted);
+                }
+            }
+            "response.reasoning_text.delta" => {
+                if let Some(emitted) = self
+                    .state
+                    .reasoning_parts
+                    .entry_for_parts(
+                        event.item_id,
+                        event.output_index.unwrap_or(0),
+                        event.content_index,
+                    )
+                    .push(delta, allow)
+                {
+                    self.state.reasoning.push_str(emitted);
+                    sink.on_reasoning_delta(emitted);
+                }
+            }
+            "response.reasoning_summary_text.delta" => {
+                if let Some(emitted) = self
+                    .state
+                    .reasoning_summary_parts
+                    .entry_for_parts(
+                        event.item_id,
+                        event.output_index.unwrap_or(0),
+                        event.content_index,
+                    )
+                    .push(delta, allow)
+                {
+                    self.state.reasoning.push_str(emitted);
+                    sink.on_reasoning_delta(emitted);
+                }
+            }
+            "response.function_call_arguments.delta" => {
+                if let Some(index) = event.output_index {
+                    self.state.tools.append_responses_arguments(index, delta);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn accept_sequence_number(&mut self, sequence: u64) -> Result<bool, ProviderError> {
+        match self.state.last_sequence_number {
+            Some(previous) if sequence == previous => Ok(false),
+            Some(previous) if sequence < previous => Err(ProviderError::message(format!(
+                "Responses stream sequence_number {sequence} arrived after {previous}."
+            ))),
+            _ => {
+                self.state.last_sequence_number = Some(sequence);
+                Ok(true)
+            }
+        }
+    }
 
     fn accept_event(&mut self, value: &Value) -> Result<bool, ProviderError> {
         if let Some(sequence) = value.get("sequence_number").and_then(Value::as_u64) {
-            match self.state.last_sequence_number {
-                Some(previous) if sequence == previous => return Ok(false),
-                Some(previous) if sequence < previous => {
-                    return Err(ProviderError::message(format!(
-                        "Responses stream sequence_number {sequence} arrived after {previous}."
-                    )));
-                }
-                _ => self.state.last_sequence_number = Some(sequence),
-            }
-            return Ok(true);
+            return self.accept_sequence_number(sequence);
         }
         if let Some(key) = event_key(value) {
             return Ok(self.state.seen_event_keys.insert(key));
@@ -812,17 +1007,15 @@ impl ResponsesTurnAssembler {
     }
 
     fn push_reasoning_summary(&mut self, value: &Value, delta: &str, sink: &dyn ModelEventSink) {
-        let key = text_part_key(value);
         let allow = self.allow_cumulative_delta;
         if let Some(delta) = self
             .state
             .reasoning_summary_parts
-            .entry(key)
-            .or_default()
+            .entry_for(value)
             .push(delta, allow)
         {
-            self.state.reasoning.push_str(&delta);
-            sink.on_reasoning_delta(&delta);
+            self.state.reasoning.push_str(delta);
+            sink.on_reasoning_delta(delta);
         }
     }
 
@@ -832,32 +1025,28 @@ impl ResponsesTurnAssembler {
         text: &str,
         sink: &dyn ModelEventSink,
     ) -> Result<(), ProviderError> {
-        let key = text_part_key(value);
         if let Some(suffix) = self
             .state
             .reasoning_summary_parts
-            .entry(key)
-            .or_default()
+            .entry_for(value)
             .complete(text)?
         {
-            self.state.reasoning.push_str(&suffix);
-            sink.on_reasoning_delta(&suffix);
+            self.state.reasoning.push_str(suffix);
+            sink.on_reasoning_delta(suffix);
         }
         Ok(())
     }
 
     fn push_reasoning(&mut self, value: &Value, delta: &str, sink: &dyn ModelEventSink) {
-        let key = text_part_key(value);
         let allow = self.allow_cumulative_delta;
         if let Some(delta) = self
             .state
             .reasoning_parts
-            .entry(key)
-            .or_default()
+            .entry_for(value)
             .push(delta, allow)
         {
-            self.state.reasoning.push_str(&delta);
-            sink.on_reasoning_delta(&delta);
+            self.state.reasoning.push_str(delta);
+            sink.on_reasoning_delta(delta);
         }
     }
 
@@ -867,32 +1056,18 @@ impl ResponsesTurnAssembler {
         text: &str,
         sink: &dyn ModelEventSink,
     ) -> Result<(), ProviderError> {
-        let key = text_part_key(value);
-        if let Some(suffix) = self
-            .state
-            .reasoning_parts
-            .entry(key)
-            .or_default()
-            .complete(text)?
-        {
-            self.state.reasoning.push_str(&suffix);
-            sink.on_reasoning_delta(&suffix);
+        if let Some(suffix) = self.state.reasoning_parts.entry_for(value).complete(text)? {
+            self.state.reasoning.push_str(suffix);
+            sink.on_reasoning_delta(suffix);
         }
         Ok(())
     }
 
     fn push_output(&mut self, value: &Value, delta: &str, sink: &dyn ModelEventSink) {
-        let key = text_part_key(value);
         let allow = self.allow_cumulative_delta;
-        if let Some(delta) = self
-            .state
-            .output_parts
-            .entry(key)
-            .or_default()
-            .push(delta, allow)
-        {
-            self.state.text.push_str(&delta);
-            sink.on_text_delta(&delta);
+        if let Some(delta) = self.state.output_parts.entry_for(value).push(delta, allow) {
+            self.state.text.push_str(delta);
+            sink.on_text_delta(delta);
         }
     }
 
@@ -902,16 +1077,9 @@ impl ResponsesTurnAssembler {
         text: &str,
         sink: &dyn ModelEventSink,
     ) -> Result<(), ProviderError> {
-        let key = text_part_key(value);
-        if let Some(suffix) = self
-            .state
-            .output_parts
-            .entry(key)
-            .or_default()
-            .complete(text)?
-        {
-            self.state.text.push_str(&suffix);
-            sink.on_text_delta(&suffix);
+        if let Some(suffix) = self.state.output_parts.entry_for(value).complete(text)? {
+            self.state.text.push_str(suffix);
+            sink.on_text_delta(suffix);
         }
         Ok(())
     }
@@ -920,16 +1088,11 @@ impl ResponsesTurnAssembler {
         if item.get("type").and_then(Value::as_str) != Some("function_call") {
             return;
         }
-        self.state.tools.apply_chat_delta(
-            &json!({
-                "index": index,
-                "id": item.get("call_id").and_then(Value::as_str).unwrap_or_default(),
-                "function": {
-                    "name": item.get("name").and_then(Value::as_str).unwrap_or_default(),
-                    "arguments": item.get("arguments").and_then(Value::as_str).unwrap_or_default(),
-                }
-            }),
-            index,
+        self.state.tools.upsert_responses_call(
+            index as u64,
+            item.get("call_id").and_then(Value::as_str),
+            item.get("name").and_then(Value::as_str),
+            item.get("arguments").and_then(Value::as_str),
             snapshot,
         );
     }
@@ -976,16 +1139,11 @@ fn merge_snapshot_items(
         match item.get("type").and_then(Value::as_str) {
             Some("reasoning" | "web_search_call") => replay.upsert(item),
             Some("function_call") => {
-                tools.apply_chat_delta(
-                    &json!({
-                        "index": index,
-                        "id": item.get("call_id").and_then(Value::as_str).unwrap_or_default(),
-                        "function": {
-                            "name": item.get("name").and_then(Value::as_str).unwrap_or_default(),
-                            "arguments": item.get("arguments").and_then(Value::as_str).unwrap_or_default(),
-                        }
-                    }),
-                    index,
+                tools.upsert_responses_call(
+                    index as u64,
+                    item.get("call_id").and_then(Value::as_str),
+                    item.get("name").and_then(Value::as_str),
+                    item.get("arguments").and_then(Value::as_str),
                     true,
                 );
             }
@@ -1008,28 +1166,6 @@ fn event_key(value: &Value) -> Option<String> {
         .get("sequence_number")
         .or_else(|| value.get("event_id"))?;
     Some(sequence.to_string())
-}
-
-fn text_part_key(value: &Value) -> String {
-    let item = value
-        .get("item_id")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            format!(
-                "output:{}",
-                value
-                    .get("output_index")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0)
-            )
-        });
-    let content_index = value
-        .get("summary_index")
-        .or_else(|| value.get("content_index"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    format!("{item}:{content_index}")
 }
 
 fn terminal_snapshot(value: &Value) -> Option<&Value> {
@@ -1085,12 +1221,23 @@ fn replay_item_key(item: &Value) -> Option<String> {
 }
 
 fn usage_from_responses(value: &Value) -> Option<Value> {
-    value
+    if let Some(usage) = value
         .get("response")
         .and_then(|response| response.get("usage"))
         .filter(|usage| !usage.is_null())
-        .cloned()
-        .or_else(|| usage_value(value))
+    {
+        return Some(usage.clone());
+    }
+    if value.get("usage").is_none()
+        && value.get("response").is_none()
+        && value
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.ends_with(".delta"))
+    {
+        return None;
+    }
+    usage_value(value)
 }
 
 fn extract_responses_output_text(value: &Value) -> String {

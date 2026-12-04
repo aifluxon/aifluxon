@@ -3,6 +3,79 @@ use aifluxon_core::{
 };
 use jsonschema::error::ValidationErrorKind;
 use serde_json::{json, Value};
+use std::io::{self, Write};
+
+pub struct CompiledToolValidator {
+    validator: Option<jsonschema::Validator>,
+}
+
+impl CompiledToolValidator {
+    pub fn compile(schema: &Value) -> Self {
+        let mut relaxed = schema.clone();
+        if let Some(object) = relaxed.as_object_mut() {
+            object.insert("additionalProperties".to_string(), json!(true));
+            object.entry("type").or_insert_with(|| json!("object"));
+        }
+        Self {
+            validator: jsonschema::validator_for(&relaxed).ok(),
+        }
+    }
+
+    pub fn validate(&self, arguments: &Value) -> Result<(), ToolValidationError> {
+        if !arguments.is_object() {
+            return Err(ToolValidationError::SchemaViolation {
+                kind: "type".to_string(),
+                path: String::new(),
+                message: "Tool arguments must be a JSON object.".to_string(),
+            });
+        }
+        match &self.validator {
+            Some(validator) => validator
+                .iter_errors(arguments)
+                .next()
+                .map(schema_violation)
+                .map_or(Ok(()), Err),
+            None => Ok(()),
+        }
+    }
+}
+
+struct BoundedSizeWriter {
+    written: usize,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl Write for BoundedSizeWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.written = self.written.saturating_add(buf.len());
+        if self.written > self.limit {
+            self.exceeded = true;
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "tool arguments exceeded maximum byte limit",
+            ));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub fn check_tool_arguments_size(arguments: &Value) -> Result<(), ToolValidationError> {
+    let mut writer = BoundedSizeWriter {
+        written: 0,
+        limit: MAX_TOOL_ARGUMENT_BYTES,
+        exceeded: false,
+    };
+    match serde_json::to_writer(&mut writer, arguments) {
+        Ok(()) => Ok(()),
+        Err(_) if writer.exceeded => Err(ToolValidationError::OversizedArgument),
+        Err(_) => Err(ToolValidationError::InvalidJson),
+    }
+}
 
 pub fn parse_tool_arguments(raw: &str) -> Result<Value, ToolValidationError> {
     if raw.len() > MAX_TOOL_ARGUMENT_BYTES {
@@ -19,26 +92,7 @@ pub fn validate_tool_arguments(
     schema: &Value,
     arguments: &Value,
 ) -> Result<(), ToolValidationError> {
-    if !arguments.is_object() {
-        return Err(ToolValidationError::SchemaViolation {
-            kind: "type".to_string(),
-            path: String::new(),
-            message: "Tool arguments must be a JSON object.".to_string(),
-        });
-    }
-    let mut relaxed = schema.clone();
-    if let Some(object) = relaxed.as_object_mut() {
-        object.insert("additionalProperties".to_string(), json!(true));
-        object.entry("type").or_insert_with(|| json!("object"));
-    }
-    match jsonschema::validator_for(&relaxed) {
-        Ok(validator) => validator
-            .iter_errors(arguments)
-            .next()
-            .map(schema_violation)
-            .map_or(Ok(()), Err),
-        Err(_) => Ok(()),
-    }
+    CompiledToolValidator::compile(schema).validate(arguments)
 }
 
 fn schema_violation(error: jsonschema::ValidationError<'_>) -> ToolValidationError {
@@ -47,7 +101,7 @@ fn schema_violation(error: jsonschema::ValidationError<'_>) -> ToolValidationErr
         ValidationErrorKind::Required { property } => {
             if let Some(property) = property.as_str() {
                 path.push('/');
-                path.push_str(&escape_json_pointer_segment(property));
+                push_escaped_json_pointer_segment(&mut path, property);
             }
             "required"
         }
@@ -76,8 +130,18 @@ fn schema_violation(error: jsonschema::ValidationError<'_>) -> ToolValidationErr
     }
 }
 
-fn escape_json_pointer_segment(segment: &str) -> String {
-    segment.replace('~', "~0").replace('/', "~1")
+fn push_escaped_json_pointer_segment(out: &mut String, segment: &str) {
+    if !segment.contains(['~', '/']) {
+        out.push_str(segment);
+        return;
+    }
+    for ch in segment.chars() {
+        match ch {
+            '~' => out.push_str("~0"),
+            '/' => out.push_str("~1"),
+            other => out.push(other),
+        }
+    }
 }
 
 pub fn prepare_tool_call(
@@ -86,6 +150,34 @@ pub fn prepare_tool_call(
 ) -> Result<PreparedToolCall, ToolValidationError> {
     let arguments = parse_tool_arguments(raw_arguments)?;
     validate_tool_arguments(&descriptor.input_schema, &arguments)?;
+    Ok(PreparedToolCall {
+        name: descriptor.name.clone(),
+        arguments,
+        effect: descriptor.effect,
+    })
+}
+
+pub fn prepare_tool_call_with_validator(
+    descriptor: &ToolDescriptor,
+    validator: &CompiledToolValidator,
+    raw_arguments: &str,
+) -> Result<PreparedToolCall, ToolValidationError> {
+    let arguments = parse_tool_arguments(raw_arguments)?;
+    validator.validate(&arguments)?;
+    Ok(PreparedToolCall {
+        name: descriptor.name.clone(),
+        arguments,
+        effect: descriptor.effect,
+    })
+}
+
+pub fn prepare_tool_call_value_with_validator(
+    descriptor: &ToolDescriptor,
+    validator: &CompiledToolValidator,
+    arguments: Value,
+) -> Result<PreparedToolCall, ToolValidationError> {
+    check_tool_arguments_size(&arguments)?;
+    validator.validate(&arguments)?;
     Ok(PreparedToolCall {
         name: descriptor.name.clone(),
         arguments,

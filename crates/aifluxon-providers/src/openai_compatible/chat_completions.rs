@@ -38,24 +38,26 @@ pub(crate) fn message_to_wire(message: &Message) -> Value {
         "content": content_to_wire(message),
     });
     if !message.tool_calls.is_empty() {
+        let extra_by_call = message
+            .provider_state
+            .as_ref()
+            .and_then(|state| state.get("tool_call_extra_content"));
         wire["tool_calls"] = Value::Array(
             message
                 .tool_calls
                 .iter()
                 .map(|call| {
+                    let wire_id = call.wire_call_id_cow();
                     let mut wire = json!({
-                        "id": call.wire_call_id(),
+                        "id": wire_id.as_ref(),
                         "type": "function",
                         "function": {
                             "name": call.name,
                             "arguments": call.arguments.to_string(),
                         }
                     });
-                    if let Some(extra) = message
-                        .provider_state
-                        .as_ref()
-                        .and_then(|state| state.get("tool_call_extra_content"))
-                        .and_then(|metadata| metadata.get(call.wire_call_id()))
+                    if let Some(extra) = extra_by_call
+                        .and_then(|metadata| metadata.get(wire_id.as_ref()))
                         .filter(|extra| extra.is_object())
                     {
                         wire["extra_content"] = extra.clone();
@@ -143,6 +145,41 @@ pub struct ChatCompletionsTurnAssembler {
 }
 
 impl ChatCompletionsTurnAssembler {
+    pub(super) fn has_gemini_contract(&self) -> bool {
+        self.gemini_thoughts.is_some()
+    }
+
+    pub(super) fn apply_fast_delta(
+        &mut self,
+        finish_reason: Option<&str>,
+        content: Option<&str>,
+        reasoning: Option<&str>,
+        sink: &dyn ModelEventSink,
+    ) {
+        if let Some(reason) = finish_reason {
+            if !reason.is_empty() && reason != "null" {
+                self.finish_reason = Some(reason.to_string());
+            }
+        }
+        if let Some(reasoning_delta) = reasoning {
+            if let Some(delta) = self.reasoning.push_compatible_slice(
+                reasoning_delta,
+                false,
+                self.allow_cumulative_delta,
+            ) {
+                sink.on_reasoning_delta(delta);
+            }
+        }
+        if let Some(visible) = content.filter(|content| !content.is_empty()) {
+            if let Some(delta) =
+                self.text
+                    .push_compatible_slice(visible, false, self.allow_cumulative_delta)
+            {
+                sink.on_text_delta(delta);
+            }
+        }
+    }
+
     pub(crate) fn use_gemini_contract(&mut self) {
         self.tools.use_gemini_contract();
         self.gemini_thoughts.get_or_insert_with(Default::default);
@@ -156,19 +193,20 @@ impl ChatCompletionsTurnAssembler {
         sink: &dyn ModelEventSink,
     ) {
         if !reasoning.is_empty() {
-            if let Some(delta) =
-                self.reasoning
-                    .push_compatible(reasoning, snapshot, self.allow_cumulative_delta)
-            {
-                sink.on_reasoning_delta(&delta);
+            if let Some(delta) = self.reasoning.push_compatible_slice(
+                reasoning,
+                snapshot,
+                self.allow_cumulative_delta,
+            ) {
+                sink.on_reasoning_delta(delta);
             }
         }
         if !visible.is_empty() {
             if let Some(delta) =
                 self.text
-                    .push_compatible(visible, snapshot, self.allow_cumulative_delta)
+                    .push_compatible_slice(visible, snapshot, self.allow_cumulative_delta)
             {
-                sink.on_text_delta(&delta);
+                sink.on_text_delta(delta);
             }
         }
     }
@@ -183,10 +221,10 @@ impl ChatCompletionsTurnAssembler {
         self.tools.use_metadata_snapshots();
     }
 
-    pub fn finish_checked(self) -> Result<ModelTurn, aifluxon_core::ProviderError> {
+    pub fn finish_checked(mut self) -> Result<ModelTurn, aifluxon_core::ProviderError> {
         use aifluxon_core::ProviderError;
         match self.finish_reason.as_deref() {
-            Some("stop" | "tool_calls") => {}
+            Some("stop" | "tool_calls" | "function_call") => {}
             Some("length") => return Err(ProviderError::new(aifluxon_core::ProviderErrorCode::OutputLimit,
                 "PROVIDER_OUTPUT_LIMIT: Output token limit reached; no tools from this truncated response were dispatched.",
             )),
@@ -200,8 +238,12 @@ impl ChatCompletionsTurnAssembler {
                 "PROVIDER_STREAM_CLOSED: Response ended without a finish reason.",
             )),
         }
-        self.tools.validate()?;
-        let turn = self.finish();
+        self.flush_content(&aifluxon_core::NoopModelEventSink);
+        let tools = std::mem::take(&mut self.tools);
+        let tool_metadata = tools.extra_content_by_call_id();
+        let observed_tool_calls = tools.observed_call_count();
+        let tool_calls = tools.validate_and_finish()?;
+        let turn = self.into_turn(tool_metadata, observed_tool_calls, tool_calls);
         super::reliability::validate_turn(&turn)?;
         Ok(turn)
     }
@@ -267,12 +309,12 @@ impl ChatCompletionsTurnAssembler {
             .or_else(|| delta_value.get("reasoning"))
             .and_then(Value::as_str)
         {
-            if let Some(delta) = self.reasoning.push_compatible(
+            if let Some(delta) = self.reasoning.push_compatible_slice(
                 reasoning_delta,
                 is_snapshot,
                 self.allow_cumulative_delta,
             ) {
-                sink.on_reasoning_delta(&delta);
+                sink.on_reasoning_delta(delta);
             }
         }
 
@@ -289,7 +331,9 @@ impl ChatCompletionsTurnAssembler {
                 let (visible, reasoning) = parser.push(
                     content,
                     delta_value
-                        .pointer("/extra_content/google/thought")
+                        .get("extra_content")
+                        .and_then(|extra| extra.get("google"))
+                        .and_then(|google| google.get("thought"))
                         .and_then(Value::as_bool),
                 );
                 self.emit_content(&visible, &reasoning, is_snapshot, sink);
@@ -299,10 +343,11 @@ impl ChatCompletionsTurnAssembler {
         }
 
         if let Some(delta_tool_calls) = delta_value.get("tool_calls").and_then(Value::as_array) {
-            if delta_tool_calls
-                .iter()
-                .any(|call| call.pointer("/extra_content/google").is_some())
-            {
+            if delta_tool_calls.iter().any(|call| {
+                call.get("extra_content")
+                    .and_then(|extra| extra.get("google"))
+                    .is_some()
+            }) {
                 self.use_gemini_contract();
             }
             for (fallback_position, delta_tool_call) in delta_tool_calls.iter().enumerate() {
@@ -314,9 +359,19 @@ impl ChatCompletionsTurnAssembler {
 
     pub fn finish(mut self) -> ModelTurn {
         self.flush_content(&aifluxon_core::NoopModelEventSink);
-        let tool_metadata = self.tools.extra_content_by_call_id();
-        let observed_tool_calls = self.tools.observed_call_count();
-        let tool_calls = finished_tool_calls(self.tools);
+        let tools = std::mem::take(&mut self.tools);
+        let tool_metadata = tools.extra_content_by_call_id();
+        let observed_tool_calls = tools.observed_call_count();
+        let tool_calls = finished_tool_calls(tools);
+        self.into_turn(tool_metadata, observed_tool_calls, tool_calls)
+    }
+
+    fn into_turn(
+        self,
+        tool_metadata: Value,
+        observed_tool_calls: usize,
+        tool_calls: Vec<ToolCall>,
+    ) -> ModelTurn {
         let terminal = if !tool_calls.is_empty()
             || matches!(
                 self.finish_reason.as_deref(),
@@ -373,17 +428,24 @@ pub(crate) fn finished_tool_calls(assembler: ToolCallAssembler) -> Vec<ToolCall>
 }
 
 pub(crate) fn usage_value(value: &Value) -> Option<Value> {
+    if let Some(usage) = value.get("usage") {
+        if let Some(object) = usage.as_object() {
+            if !object.is_empty() {
+                return Some(usage.clone());
+            }
+        }
+        // Standard streaming delta chunks set `"usage": null` at top level until the final chunk.
+        if usage.is_null() {
+            return None;
+        }
+    }
     find_usage_value(value)
 }
 
 fn find_usage_value(value: &Value) -> Option<Value> {
-    let usage = value.get("usage").filter(|usage| {
-        usage.is_object()
-            && !usage
-                .as_object()
-                .map(|object| object.is_empty())
-                .unwrap_or(false)
-    });
+    let usage = value
+        .get("usage")
+        .filter(|usage| usage.as_object().is_some_and(|object| !object.is_empty()));
     if let Some(usage) = usage {
         return Some(usage.clone());
     }
@@ -392,7 +454,12 @@ fn find_usage_value(value: &Value) -> Option<Value> {
         Value::Array(items) => items.iter().find_map(find_usage_value),
         Value::Object(object) => object
             .iter()
-            .filter(|(key, _)| key.as_str() != "raw_usage" && key.as_str() != "rawUsage")
+            .filter(|(key, _)| {
+                !matches!(
+                    key.as_str(),
+                    "raw_usage" | "rawUsage" | "delta" | "message" | "tool_calls" | "input"
+                )
+            })
             .find_map(|(_, nested)| find_usage_value(nested)),
         _ => None,
     }

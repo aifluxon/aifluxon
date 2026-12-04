@@ -2,10 +2,12 @@
 
 use aifluxon_core::{ToolCall, ToolInvocationId};
 use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
+
+const MAX_PENDING_TOOL_CALLS: usize = 1024;
 
 #[derive(Default)]
 struct PendingToolCall {
-    observed: bool,
     id: String,
     name: String,
     arguments: String,
@@ -23,14 +25,16 @@ pub enum StreamDeltaKind {
 
 #[derive(Default)]
 pub struct ToolCallAssembler {
-    calls: Vec<PendingToolCall>,
+    calls: BTreeMap<u64, PendingToolCall>,
+    next_fallback_index: u64,
     metadata_snapshots: bool,
     gemini_contract: bool,
+    exceeded_limit: bool,
 }
 
 impl ToolCallAssembler {
     pub(crate) fn observed_call_count(&self) -> usize {
-        self.calls.iter().filter(|call| call.observed).count()
+        self.calls.len()
     }
 
     pub(crate) fn use_gemini_contract(&mut self) {
@@ -41,26 +45,135 @@ impl ToolCallAssembler {
         self.metadata_snapshots = true;
     }
 
-    pub(crate) fn validate(&self) -> Result<(), aifluxon_core::ProviderError> {
-        let mut ids = std::collections::HashSet::new();
-        for call in &self.calls {
-            // Responses output indices also include reasoning/message items. Gaps are
-            // placeholders, while an observed empty tool delta must still fail validation.
-            if !call.observed {
-                continue;
+    fn get_or_insert_slot(&mut self, index: u64) -> Option<&mut PendingToolCall> {
+        if !self.calls.contains_key(&index) {
+            if self.calls.len() >= MAX_PENDING_TOOL_CALLS {
+                self.exceeded_limit = true;
+                return None;
             }
+            if index >= self.next_fallback_index {
+                self.next_fallback_index = index.saturating_add(1);
+            }
+        }
+        Some(self.calls.entry(index).or_default())
+    }
+
+    pub(crate) fn upsert_responses_call(
+        &mut self,
+        index: u64,
+        call_id: Option<&str>,
+        name: Option<&str>,
+        arguments: Option<&str>,
+        is_snapshot: bool,
+    ) {
+        let metadata_snapshots = self.metadata_snapshots;
+        let Some(accumulator) = self.get_or_insert_slot(index) else {
+            return;
+        };
+        if let Some(id) = call_id {
+            if is_snapshot || metadata_snapshots {
+                if !id.is_empty() {
+                    accumulator.id.clear();
+                    accumulator.id.push_str(id);
+                }
+            } else {
+                accumulator.id.push_str(id);
+            }
+        }
+        if let Some(name) = name {
+            if is_snapshot || metadata_snapshots {
+                if !name.is_empty() {
+                    accumulator.name.clear();
+                    accumulator.name.push_str(name);
+                }
+            } else {
+                accumulator.name.push_str(name);
+            }
+        }
+        if let Some(arguments) = arguments {
+            if is_snapshot {
+                accumulator.arguments.clear();
+                accumulator.arguments.push_str(arguments);
+            } else {
+                accumulator.arguments.push_str(arguments);
+            }
+        }
+    }
+
+    pub(crate) fn append_responses_arguments(&mut self, index: u64, arguments_delta: &str) {
+        if let Some(accumulator) = self.get_or_insert_slot(index) {
+            accumulator.arguments.push_str(arguments_delta);
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), aifluxon_core::ProviderError> {
+        if self.exceeded_limit {
+            return Err(aifluxon_core::ProviderError::new(
+                aifluxon_core::ProviderErrorCode::InvalidToolCall,
+                "PROVIDER_INVALID_TOOL_CALL: Tool call count exceeded safety limit; no tools were dispatched.",
+            ));
+        }
+        let mut ids = HashSet::with_capacity(self.calls.len());
+        for call in self.calls.values() {
             if call.id.trim().is_empty()
                 || call.name.trim().is_empty()
                 || !ids.insert(call.id.as_str())
                 || !serde_json::from_str::<Value>(&call.arguments)
                     .is_ok_and(|arguments| arguments.is_object())
             {
-                return Err(aifluxon_core::ProviderError::new(aifluxon_core::ProviderErrorCode::InvalidToolCall,
+                return Err(aifluxon_core::ProviderError::new(
+                    aifluxon_core::ProviderErrorCode::InvalidToolCall,
                     "PROVIDER_INVALID_TOOL_CALL: Incomplete tool identity or JSON arguments; no tools were dispatched.",
                 ));
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn validate_and_finish(self) -> Result<Vec<ToolCall>, aifluxon_core::ProviderError> {
+        if self.exceeded_limit {
+            return Err(aifluxon_core::ProviderError::new(
+                aifluxon_core::ProviderErrorCode::InvalidToolCall,
+                "PROVIDER_INVALID_TOOL_CALL: Tool call count exceeded safety limit; no tools were dispatched.",
+            ));
+        }
+        let mut ids = HashSet::with_capacity(self.calls.len());
+        let mut result = Vec::with_capacity(self.calls.len());
+        for (_, call) in self.calls {
+            let trimmed_id = call.id.trim();
+            if trimmed_id.is_empty() || call.name.trim().is_empty() {
+                return Err(aifluxon_core::ProviderError::new(
+                    aifluxon_core::ProviderErrorCode::InvalidToolCall,
+                    "PROVIDER_INVALID_TOOL_CALL: Incomplete tool identity or JSON arguments; no tools were dispatched.",
+                ));
+            }
+            let Ok(arguments) = serde_json::from_str::<Value>(&call.arguments) else {
+                return Err(aifluxon_core::ProviderError::new(
+                    aifluxon_core::ProviderErrorCode::InvalidToolCall,
+                    "PROVIDER_INVALID_TOOL_CALL: Incomplete tool identity or JSON arguments; no tools were dispatched.",
+                ));
+            };
+            if !arguments.is_object() {
+                return Err(aifluxon_core::ProviderError::new(
+                    aifluxon_core::ProviderErrorCode::InvalidToolCall,
+                    "PROVIDER_INVALID_TOOL_CALL: Incomplete tool identity or JSON arguments; no tools were dispatched.",
+                ));
+            }
+            let id = ToolInvocationId::from_stable_key(&call.id);
+            if !ids.insert(call.id.clone()) {
+                return Err(aifluxon_core::ProviderError::new(
+                    aifluxon_core::ProviderErrorCode::InvalidToolCall,
+                    "PROVIDER_INVALID_TOOL_CALL: Incomplete tool identity or JSON arguments; no tools were dispatched.",
+                ));
+            }
+            result.push(ToolCall {
+                id,
+                name: call.name,
+                arguments,
+                provider_call_id: Some(call.id),
+            });
+        }
+        Ok(result)
     }
 
     pub fn apply_chat_delta(
@@ -69,7 +182,7 @@ impl ToolCallAssembler {
         fallback_position: usize,
         is_snapshot: bool,
     ) {
-        let index = if self.gemini_contract
+        let index: u64 = if self.gemini_contract
             && delta_tool_call
                 .get("index")
                 .and_then(Value::as_u64)
@@ -84,20 +197,28 @@ impl ToolCallAssembler {
                 .map(|id| {
                     self.calls
                         .iter()
-                        .position(|call| call.id == id)
-                        .unwrap_or(self.calls.len())
+                        .find(|(_, call)| call.id == id)
+                        .map(|(&idx, _)| idx)
+                        .unwrap_or(self.next_fallback_index)
                 })
                 .unwrap_or_else(|| {
-                    streamed_tool_call_index(delta_tool_call, fallback_position, self.calls.len())
+                    streamed_tool_call_index_u64(
+                        delta_tool_call,
+                        fallback_position,
+                        self.next_fallback_index,
+                    )
                 })
         } else {
-            streamed_tool_call_index(delta_tool_call, fallback_position, self.calls.len())
+            streamed_tool_call_index_u64(
+                delta_tool_call,
+                fallback_position,
+                self.next_fallback_index,
+            )
         };
-        while self.calls.len() <= index {
-            self.calls.push(PendingToolCall::default());
-        }
-        let accumulator = &mut self.calls[index];
-        accumulator.observed = true;
+        let metadata_snapshots = self.metadata_snapshots;
+        let Some(accumulator) = self.get_or_insert_slot(index) else {
+            return;
+        };
         if let Some(extra) = delta_tool_call
             .get("extra_content")
             .filter(|value| value.is_object())
@@ -110,23 +231,30 @@ impl ToolCallAssembler {
             );
         }
         if let Some(id) = delta_tool_call.get("id").and_then(Value::as_str) {
-            if is_snapshot || self.metadata_snapshots {
-                accumulator.id = id.to_string();
+            if is_snapshot || metadata_snapshots {
+                if !id.is_empty() {
+                    accumulator.id.clear();
+                    accumulator.id.push_str(id);
+                }
             } else {
                 accumulator.id.push_str(id);
             }
         }
         if let Some(function) = delta_tool_call.get("function") {
             if let Some(name) = function.get("name").and_then(Value::as_str) {
-                if is_snapshot || self.metadata_snapshots {
-                    accumulator.name = name.to_string();
+                if is_snapshot || metadata_snapshots {
+                    if !name.is_empty() {
+                        accumulator.name.clear();
+                        accumulator.name.push_str(name);
+                    }
                 } else {
                     accumulator.name.push_str(name);
                 }
             }
             if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
                 if is_snapshot {
-                    accumulator.arguments = arguments.to_string();
+                    accumulator.arguments.clear();
+                    accumulator.arguments.push_str(arguments);
                 } else {
                     accumulator.arguments.push_str(arguments);
                 }
@@ -134,14 +262,18 @@ impl ToolCallAssembler {
         }
         if let Some(name) = delta_tool_call.get("name").and_then(Value::as_str) {
             if is_snapshot {
-                accumulator.name = name.to_string();
+                if !name.is_empty() {
+                    accumulator.name.clear();
+                    accumulator.name.push_str(name);
+                }
             } else if accumulator.name.is_empty() {
                 accumulator.name.push_str(name);
             }
         }
         if let Some(arguments) = delta_tool_call.get("arguments").and_then(Value::as_str) {
             if is_snapshot {
-                accumulator.arguments = arguments.to_string();
+                accumulator.arguments.clear();
+                accumulator.arguments.push_str(arguments);
             } else if delta_tool_call.get("function").is_none() {
                 accumulator.arguments.push_str(arguments);
             }
@@ -150,7 +282,7 @@ impl ToolCallAssembler {
 
     pub(crate) fn extra_content_by_call_id(&self) -> Value {
         let mut metadata = serde_json::Map::new();
-        for call in &self.calls {
+        for call in self.calls.values() {
             if !call.id.is_empty() {
                 if let Some(extra) = &call.extra_content {
                     metadata.insert(call.id.clone(), extra.clone());
@@ -162,7 +294,7 @@ impl ToolCallAssembler {
 
     pub fn finish(self) -> Vec<ToolCall> {
         self.calls
-            .into_iter()
+            .into_values()
             .map(|call| {
                 let provider_call_id = if call.id.trim().is_empty() {
                     None
@@ -183,6 +315,24 @@ impl ToolCallAssembler {
             })
             .collect()
     }
+}
+
+fn streamed_tool_call_index_u64(
+    delta_tool_call: &Value,
+    fallback_position: usize,
+    next_index: u64,
+) -> u64 {
+    delta_tool_call
+        .get("index")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| {
+            let fallback = fallback_position as u64;
+            if fallback < next_index {
+                fallback
+            } else {
+                next_index
+            }
+        })
 }
 
 pub fn streamed_tool_call_index(
@@ -302,5 +452,26 @@ mod tests {
         }));
         assert_eq!(kind, StreamDeltaKind::Reasoning);
         assert_ne!(kind, StreamDeltaKind::VisibleAnswer);
+    }
+
+    #[test]
+    fn sparse_large_tool_indices_do_not_oom_or_emit_placeholders() {
+        let mut assembler = ToolCallAssembler::default();
+        assembler.use_metadata_snapshots();
+        assembler.apply_chat_delta(
+            &json!({ "index": 1_000_000_000_u64, "id": "call_sparse", "function": { "name": "lookup", "arguments": "{\"k\":" } }),
+            0,
+            false,
+        );
+        assembler.apply_chat_delta(
+            &json!({ "index": 1_000_000_000_u64, "id": "", "function": { "name": "", "arguments": "\"v\"}" } }),
+            0,
+            false,
+        );
+        let calls = assembler.validate_and_finish().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "lookup");
+        assert_eq!(calls[0].provider_call_id.as_deref(), Some("call_sparse"));
+        assert_eq!(calls[0].arguments, json!({ "k": "v" }));
     }
 }

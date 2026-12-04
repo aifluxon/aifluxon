@@ -1,8 +1,8 @@
 use aifluxon_core::{Message, ProviderId, RunId, RunState, SessionId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub type TimestampMillis = u64;
@@ -122,17 +122,17 @@ pub trait RunCheckpointStore: Send + Sync {
 
 #[derive(Clone, Default)]
 pub struct InMemorySessionStore {
-    records: Arc<Mutex<HashMap<SessionId, SessionRecord>>>,
+    records: Arc<RwLock<HashMap<SessionId, SessionRecord>>>,
 }
 
 #[async_trait::async_trait]
 impl SessionStore for InMemorySessionStore {
     async fn load(&self, id: &SessionId) -> Result<Option<SessionRecord>, StoreError> {
-        Ok(self.records.lock().map_err(lock_error)?.get(id).cloned())
+        Ok(self.records.read().map_err(lock_error)?.get(id).cloned())
     }
 
     async fn save(&self, mut record: SessionRecord) -> Result<SessionRecord, StoreError> {
-        let mut records = self.records.lock().map_err(lock_error)?;
+        let mut records = self.records.write().map_err(lock_error)?;
         match records.get(&record.id) {
             Some(existing) if existing.revision != record.revision => {
                 return Err(StoreError::Conflict)
@@ -140,33 +140,33 @@ impl SessionStore for InMemorySessionStore {
             None if record.revision != 0 => return Err(StoreError::Conflict),
             _ => {}
         }
-        record.revision = record.revision.saturating_add(1);
+        record.revision = record.revision.checked_add(1).ok_or(StoreError::Conflict)?;
         record.updated_at = now_millis();
         records.insert(record.id, record.clone());
         Ok(record)
     }
 
     async fn delete(&self, id: &SessionId) -> Result<(), StoreError> {
-        self.records.lock().map_err(lock_error)?.remove(id);
+        self.records.write().map_err(lock_error)?.remove(id);
         Ok(())
     }
 
     async fn list(&self) -> Result<Vec<SessionSummary>, StoreError> {
         let mut values = self
             .records
-            .lock()
+            .read()
             .map_err(lock_error)?
             .values()
             .map(SessionSummary::from)
             .collect::<Vec<_>>();
-        values.sort_by_key(|record| (std::cmp::Reverse(record.updated_at), record.id.hyphenated()));
+        values.sort_by_key(|record| (std::cmp::Reverse(record.updated_at), record.id));
         Ok(values)
     }
 }
 
 #[derive(Clone, Default)]
 pub struct InMemoryProviderStateStore {
-    records: Arc<Mutex<HashMap<(SessionId, ProviderId), ProviderStateRecord>>>,
+    records: Arc<RwLock<HashMap<SessionId, HashMap<ProviderId, ProviderStateRecord>>>>,
 }
 
 #[async_trait::async_trait]
@@ -178,17 +178,20 @@ impl ProviderStateStore for InMemoryProviderStateStore {
     ) -> Result<Option<ProviderStateRecord>, StoreError> {
         Ok(self
             .records
-            .lock()
+            .read()
             .map_err(lock_error)?
-            .get(&(*session_id, provider_id.clone()))
+            .get(session_id)
+            .and_then(|providers| providers.get(provider_id))
             .cloned())
     }
 
     async fn save(&self, record: ProviderStateRecord) -> Result<(), StoreError> {
         self.records
-            .lock()
+            .write()
             .map_err(lock_error)?
-            .insert((record.session_id, record.provider_id.clone()), record);
+            .entry(record.session_id)
+            .or_default()
+            .insert(record.provider_id.clone(), record);
         Ok(())
     }
 
@@ -197,40 +200,91 @@ impl ProviderStateStore for InMemoryProviderStateStore {
         session_id: &SessionId,
         provider_id: &ProviderId,
     ) -> Result<(), StoreError> {
-        self.records
-            .lock()
-            .map_err(lock_error)?
-            .remove(&(*session_id, provider_id.clone()));
+        let mut records = self.records.write().map_err(lock_error)?;
+        if let Some(providers) = records.get_mut(session_id) {
+            providers.remove(provider_id);
+            if providers.is_empty() {
+                records.remove(session_id);
+            }
+        }
         Ok(())
     }
 }
 
-#[derive(Clone, Default)]
+const DEFAULT_CHECKPOINT_CAPACITY: usize = 512;
+
+struct CheckpointStoreInner {
+    records: HashMap<RunId, RunCheckpoint>,
+    order: VecDeque<RunId>,
+    capacity: usize,
+}
+
+#[derive(Clone)]
 pub struct InMemoryRunCheckpointStore {
-    records: Arc<Mutex<HashMap<RunId, RunCheckpoint>>>,
+    inner: Arc<RwLock<CheckpointStoreInner>>,
+}
+
+impl Default for InMemoryRunCheckpointStore {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_CHECKPOINT_CAPACITY)
+    }
+}
+
+impl InMemoryRunCheckpointStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(CheckpointStoreInner {
+                records: HashMap::new(),
+                order: VecDeque::new(),
+                capacity,
+            })),
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl RunCheckpointStore for InMemoryRunCheckpointStore {
     async fn load(&self, run_id: &RunId) -> Result<Option<RunCheckpoint>, StoreError> {
         Ok(self
-            .records
-            .lock()
+            .inner
+            .read()
             .map_err(lock_error)?
+            .records
             .get(run_id)
             .cloned())
     }
 
     async fn save(&self, checkpoint: RunCheckpoint) -> Result<(), StoreError> {
-        self.records
-            .lock()
-            .map_err(lock_error)?
-            .insert(checkpoint.run_id, checkpoint);
+        let mut inner = self.inner.write().map_err(lock_error)?;
+        if inner.capacity == 0 {
+            return Ok(());
+        }
+        let run_id = checkpoint.run_id;
+        if let Some(existing) = inner.records.get_mut(&run_id) {
+            *existing = checkpoint;
+            return Ok(());
+        }
+        while inner.records.len() >= inner.capacity {
+            let Some(oldest) = inner.order.pop_front() else {
+                break;
+            };
+            inner.records.remove(&oldest);
+        }
+        inner.records.insert(run_id, checkpoint);
+        inner.order.push_back(run_id);
         Ok(())
     }
 
     async fn delete(&self, run_id: &RunId) -> Result<(), StoreError> {
-        self.records.lock().map_err(lock_error)?.remove(run_id);
+        let mut inner = self.inner.write().map_err(lock_error)?;
+        inner.records.remove(run_id);
+        if inner.records.is_empty() {
+            inner.order.clear();
+        }
         Ok(())
     }
 }
@@ -277,5 +331,29 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn in_memory_checkpoint_store_bounds_retention_fifo() {
+        let store = InMemoryRunCheckpointStore::with_capacity(2);
+        let first = RunId::new();
+        let second = RunId::new();
+        let third = RunId::new();
+        for run_id in [first, second, third] {
+            store
+                .save(RunCheckpoint {
+                    run_id,
+                    session_id: None,
+                    state: RunState::Completed,
+                    messages: Vec::new(),
+                    provider_state: None,
+                    updated_at: now_millis(),
+                })
+                .await
+                .unwrap();
+        }
+        assert!(store.load(&first).await.unwrap().is_none());
+        assert!(store.load(&second).await.unwrap().is_some());
+        assert!(store.load(&third).await.unwrap().is_some());
     }
 }

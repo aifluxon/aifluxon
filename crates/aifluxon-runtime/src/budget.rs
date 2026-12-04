@@ -73,8 +73,9 @@ impl AgentLoopBudget {
                 kind: AgentBudgetKind::ModelRounds,
             });
         }
+        self.check_wall_time()?;
         self.model_rounds = self.model_rounds.saturating_add(1);
-        self.check_wall_time()
+        Ok(())
     }
 
     pub fn consume_tool_invocation(&mut self) -> Result<(), AgentBudgetExceeded> {
@@ -85,8 +86,9 @@ impl AgentLoopBudget {
                 kind: AgentBudgetKind::ToolInvocations,
             });
         }
+        self.check_wall_time()?;
         self.tool_invocations = self.tool_invocations.saturating_add(1);
-        self.check_wall_time()
+        Ok(())
     }
 
     pub fn consume_tokens(
@@ -95,25 +97,29 @@ impl AgentLoopBudget {
         output: u64,
         reasoning: u64,
     ) -> Result<(), AgentBudgetExceeded> {
-        self.input_tokens = self.input_tokens.saturating_add(input);
-        self.output_tokens = self.output_tokens.saturating_add(output);
-        self.reasoning_tokens = self.reasoning_tokens.saturating_add(reasoning);
-        if self.input_tokens > self.max_input_tokens {
+        let next_input = self.input_tokens.saturating_add(input);
+        let next_output = self.output_tokens.saturating_add(output);
+        let next_reasoning = self.reasoning_tokens.saturating_add(reasoning);
+        if next_input > self.max_input_tokens {
             return Err(AgentBudgetExceeded {
                 kind: AgentBudgetKind::InputTokens,
             });
         }
-        if self.output_tokens > self.max_output_tokens {
+        if next_output > self.max_output_tokens {
             return Err(AgentBudgetExceeded {
                 kind: AgentBudgetKind::OutputTokens,
             });
         }
-        if self.reasoning_tokens > self.max_reasoning_tokens {
+        if next_reasoning > self.max_reasoning_tokens {
             return Err(AgentBudgetExceeded {
                 kind: AgentBudgetKind::ReasoningTokens,
             });
         }
-        self.check_wall_time()
+        self.check_wall_time()?;
+        self.input_tokens = next_input;
+        self.output_tokens = next_output;
+        self.reasoning_tokens = next_reasoning;
+        Ok(())
     }
 
     pub fn tool_invocations(&self) -> u32 {
@@ -125,7 +131,7 @@ impl AgentLoopBudget {
     }
 
     fn check_wall_time(&self) -> Result<(), AgentBudgetExceeded> {
-        if self.started_at.elapsed() > self.max_wall_time {
+        if self.max_wall_time != Duration::MAX && self.started_at.elapsed() > self.max_wall_time {
             return Err(AgentBudgetExceeded {
                 kind: AgentBudgetKind::WallTime,
             });
@@ -192,5 +198,29 @@ mod tests {
             AgentBudgetKind::ToolInvocations
         );
         assert_eq!(budget.tool_invocations(), 64);
+    }
+
+    #[test]
+    fn rejected_budget_checks_do_not_mutate_counters() {
+        let mut budget = AgentLoopBudget::from_run_limits(RunLimits::default());
+        budget.max_input_tokens = 10;
+        budget.max_output_tokens = 5;
+        assert_eq!(
+            budget.consume_tokens(6, 6, 0).unwrap_err().kind,
+            AgentBudgetKind::OutputTokens
+        );
+        assert_eq!(budget.input_tokens, 0);
+        assert_eq!(budget.output_tokens, 0);
+        budget.started_at = Instant::now() - Duration::from_secs(31 * 60);
+        assert_eq!(
+            budget.consume_model_round().unwrap_err().kind,
+            AgentBudgetKind::WallTime
+        );
+        assert_eq!(budget.model_rounds(), 0);
+        assert_eq!(
+            budget.consume_tool_invocation().unwrap_err().kind,
+            AgentBudgetKind::WallTime
+        );
+        assert_eq!(budget.tool_invocations(), 0);
     }
 }

@@ -1,4 +1,5 @@
 use serde_json::Value;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub const MAX_HTTP_ATTEMPTS: u8 = 3;
@@ -54,7 +55,28 @@ impl std::fmt::Debug for HttpClientTuning {
     }
 }
 
+pub fn validate_http_client_tuning(tuning: &HttpClientTuning) -> Result<(), String> {
+    if let Some(proxy) = &tuning.proxy_url {
+        reqwest::Proxy::all(proxy).map_err(|_| "Invalid HTTP proxy configuration.".to_string())?;
+    }
+    Ok(())
+}
+
+pub fn shared_default_http_client() -> Result<reqwest::Client, String> {
+    static DEFAULT_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    DEFAULT_CLIENT
+        .get_or_init(|| build_http_client_uncached(HttpClientTuning::default()))
+        .clone()
+}
+
 pub fn build_http_client(tuning: HttpClientTuning) -> Result<reqwest::Client, String> {
+    if tuning == HttpClientTuning::default() {
+        return shared_default_http_client();
+    }
+    build_http_client_uncached(tuning)
+}
+
+fn build_http_client_uncached(tuning: HttpClientTuning) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .use_rustls_tls()
         .pool_max_idle_per_host(tuning.pool_max_idle_per_host)
@@ -76,10 +98,11 @@ pub fn build_http_client(tuning: HttpClientTuning) -> Result<reqwest::Client, St
 }
 
 pub fn is_transient_reqwest_error(error: &reqwest::Error) -> bool {
+    if error.is_timeout() || error.is_connect() {
+        return true;
+    }
     let text = error.to_string().to_ascii_lowercase();
-    error.is_timeout()
-        || error.is_connect()
-        || text.contains("connection closed")
+    text.contains("connection closed")
         || text.contains("unexpected eof")
         || text.contains("incomplete message")
         || text.contains("sendrequest")
@@ -151,30 +174,44 @@ pub fn is_retryable_http_status(status: u16) -> bool {
 }
 
 pub fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
-    let seconds = headers
+    let parse_seconds = |value: f64| -> Option<Duration> {
+        if value.is_nan() || value < 0.0 {
+            return None;
+        }
+        // Preserve excessive server delays as a no-retry signal, including overflow.
+        if value > 60.0 {
+            return Some(Duration::from_secs(61));
+        }
+        Duration::try_from_secs_f64(value).ok()
+    };
+    if let Some(duration) = headers
         .get("retry-after-ms")
         .and_then(|value| value.to_str().ok())
+        .map(str::trim)
         .and_then(|value| value.parse::<f64>().ok())
-        .map(|ms| ms / 1000.0)
-        .or_else(|| {
-            headers
-                .get("retry-after")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| {
-                    value.parse::<f64>().ok().or_else(|| {
-                        httpdate::parse_http_date(value).ok().map(|date| {
+        .and_then(|ms| parse_seconds(ms / 1000.0))
+    {
+        return Some(duration);
+    }
+    headers
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .and_then(|value| {
+            value
+                .parse::<f64>()
+                .ok()
+                .and_then(parse_seconds)
+                .or_else(|| {
+                    httpdate::parse_http_date(value).ok().and_then(|date| {
+                        parse_seconds(
                             date.duration_since(std::time::SystemTime::now())
                                 .unwrap_or_default()
-                                .as_secs_f64()
-                        })
+                                .as_secs_f64(),
+                        )
                     })
                 })
-        })?;
-    // Preserve excessive server delays as a no-retry signal, including overflow.
-    if seconds > 60.0 {
-        return Some(Duration::from_secs(61));
-    }
-    Duration::try_from_secs_f64(seconds).ok()
+        })
 }
 
 /// Replay only requests whose remote effects may safely be repeated. Stateful
@@ -281,14 +318,23 @@ pub async fn send_http_request_structured(
 
 pub fn sanitize_provider_error(message: impl Into<String>, secrets: &[&str]) -> String {
     let mut message = message.into();
-    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
-        message = message.replace(secret, "[redacted]");
+    if secrets.len() <= 1 {
+        if let Some(secret) = secrets.first().copied().filter(|s| !s.is_empty()) {
+            if message.contains(secret) {
+                message = message.replace(secret, "[redacted]");
+            }
+        }
+    } else {
+        let mut sorted: Vec<&str> = secrets.iter().copied().filter(|s| !s.is_empty()).collect();
+        sorted.sort_unstable_by_key(|secret| std::cmp::Reverse(secret.len()));
+        for secret in sorted {
+            if message.contains(secret) {
+                message = message.replace(secret, "[redacted]");
+            }
+        }
     }
-    if message.chars().count() > MAX_PROVIDER_ERROR_CHARS {
-        message = message
-            .chars()
-            .take(MAX_PROVIDER_ERROR_CHARS)
-            .collect::<String>();
+    if let Some((byte_index, _)) = message.char_indices().nth(MAX_PROVIDER_ERROR_CHARS) {
+        message.truncate(byte_index);
         message.push_str("...");
     }
     message

@@ -533,3 +533,54 @@ def test_structured_failed_event_preserves_metadata() -> None:
     assert event.error_kind == "RateLimited"
     assert event.http_status == 429
     assert event.retry_after_ms == 2000
+
+
+@pytest.mark.asyncio
+async def test_many_concurrent_runs_awaiting_approval_do_not_starve_thread_pool() -> None:
+    count = 48
+    agents = [
+        Agent(
+            ControlledProvider(turns=tool_turns(1)),
+            tools=[echo],
+            policy=RequireApprovalPolicy(),
+        )
+        for _ in range(count)
+    ]
+
+    async def drive(agent: Agent) -> str:
+        run = await agent.start("need approval")
+        async for event in run.events():
+            if isinstance(event, OperationRequested):
+                await run.resolve_operation(event.operation_id)
+        return (await run.result()).text
+
+    results = await asyncio.wait_for(
+        asyncio.gather(*(drive(agent) for agent in agents)),
+        timeout=10,
+    )
+    assert results == ["done"] * count
+
+
+@pytest.mark.asyncio
+async def test_failed_run_consumed_only_via_events_emits_no_unretrieved_exception() -> None:
+    loop = asyncio.get_running_loop()
+    unhandled: list[dict[str, Any]] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
+    try:
+        agent = Agent(
+            ControlledProvider(turns=tool_turns(2)),
+            tools=[echo],
+            max_model_rounds=1,
+        )
+        run = await agent.start("hit budget")
+        events = [event async for event in run.events()]
+        assert events[-1].type == "failed"
+        del run
+        import gc
+
+        gc.collect()
+        await asyncio.sleep(0)
+        assert unhandled == []
+    finally:
+        loop.set_exception_handler(previous)

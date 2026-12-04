@@ -69,10 +69,7 @@ pub fn event_to_json(event: &RunEvent) -> Value {
             let mut value = json!({ "type": "failed", "message": message });
             if let Some(error) = error {
                 value["error_code"] = json!(error.code.as_str());
-                value["error_kind"] = json!(format!(
-                    "{:?}",
-                    crate::AifluxonError::from(error.clone()).kind()
-                ));
+                value["error_kind"] = json!(provider_error_kind_name(error.code));
                 value["http_status"] = json!(error.http_status);
                 value["retry_after_ms"] = json!(error
                     .retry_after
@@ -114,6 +111,17 @@ fn run_state_name(state: RunState) -> &'static str {
         RunState::Completed => "completed",
         RunState::Failed => "failed",
         RunState::Cancelled => "cancelled",
+    }
+}
+
+fn provider_error_kind_name(code: aifluxon_core::ProviderErrorCode) -> &'static str {
+    use aifluxon_core::ProviderErrorCode;
+    match code {
+        ProviderErrorCode::Cancelled => "Cancelled",
+        ProviderErrorCode::RateLimited => "RateLimited",
+        ProviderErrorCode::BudgetExceeded => "BudgetExceeded",
+        other if other.is_retryable() => "Transient",
+        _ => "Provider",
     }
 }
 

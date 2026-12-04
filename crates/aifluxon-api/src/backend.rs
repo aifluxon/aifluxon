@@ -133,6 +133,24 @@ impl Aifluxon {
             .provider_registry
             .resolve_required(&request.model.provider)
             .map_err(|error| AifluxonError::new(AifluxonErrorKind::Provider, error.to_string()))?;
+        // Use the same allowlist for advertisement and execution, sharing precompiled
+        // validators via `ToolRegistry::subset` and deduplicating tool names.
+        let (registry, tools) =
+            match request.allowed_tools.as_ref() {
+                Some(allowed) => {
+                    let selected =
+                        Arc::new(self.configuration.tool_registry.subset(allowed).map_err(
+                            |message| AifluxonError::new(AifluxonErrorKind::Tool, message),
+                        )?);
+                    let tools = selected.descriptors();
+                    (selected, tools)
+                }
+                None => {
+                    let registry = self.configuration.tool_registry.clone();
+                    let tools = registry.descriptors();
+                    (registry, tools)
+                }
+            };
         let session_id = request.session_id;
         let mut session_record = match session_id {
             Some(session_id) => self
@@ -144,47 +162,15 @@ impl Aifluxon {
                 .unwrap_or_else(|| SessionRecord::new(session_id)),
             None => SessionRecord::new(SessionId::new()),
         };
-        let context = match existing_run {
-            Some(run_id) => self
+        let opaque_state = match session_id {
+            Some(session_id) => self
                 .configuration
-                .run_table
-                .context(&run_id)
-                .map_err(map_runtime_error)?,
-            None => self
-                .configuration
-                .run_table
-                .start(session_id, None, request.limits)
-                .map_err(map_runtime_error)?,
-        };
-        let (event_sender, event_receiver) = tokio::sync::mpsc::channel(128);
-        spawn_event_forwarder(
-            self.configuration.run_table.clone(),
-            context.run_id,
-            event_sender,
-            self.configuration.event_sink.clone(),
-        );
-
-        let tools = selected_tools(
-            &self.configuration.tool_registry,
-            request.allowed_tools.as_ref(),
-        );
-        // Use the same allowlist for advertisement and execution. A provider may
-        // return a registered tool that was not offered on this run.
-        let registry = if request.allowed_tools.is_some() {
-            let selected = ToolRegistry::new();
-            for descriptor in &tools {
-                if let Some(registered) = self.configuration.tool_registry.resolve(&descriptor.name)
-                {
-                    selected
-                        .register(descriptor.clone(), registered.executor())
-                        .map_err(|error| {
-                            AifluxonError::new(AifluxonErrorKind::Tool, error.to_string())
-                        })?;
-                }
-            }
-            Arc::new(selected)
-        } else {
-            self.configuration.tool_registry.clone()
+                .provider_state_store
+                .load(&session_id, &request.model.provider)
+                .await
+                .map_err(map_store_error)?
+                .map(|record| record.state),
+            None => None,
         };
         let mut capabilities = HashSet::new();
         for descriptor in &tools {
@@ -211,44 +197,79 @@ impl Aifluxon {
             },
             request.messages,
         );
-        let opaque_state = match session_id {
-            Some(session_id) => self
+        let context = match existing_run {
+            Some(run_id) => {
+                let state = self
+                    .configuration
+                    .run_table
+                    .state(&run_id)
+                    .map_err(map_runtime_error)?;
+                if matches!(
+                    state,
+                    RunState::Completed | RunState::Failed | RunState::Cancelled
+                ) {
+                    return Err(AifluxonError::new(
+                        AifluxonErrorKind::StateConflict,
+                        "Cannot attach to a run that is already terminal.",
+                    ));
+                }
+                self.configuration
+                    .run_table
+                    .context(&run_id)
+                    .map_err(map_runtime_error)?
+            }
+            None => self
                 .configuration
-                .provider_state_store
-                .load(&session_id, &request.model.provider)
-                .await
-                .map_err(map_store_error)?
-                .map(|record| record.state),
-            None => None,
+                .run_table
+                .start(session_id, None, request.limits)
+                .map_err(map_runtime_error)?,
         };
+        let checkpoint_store = self.configuration.checkpoint_store.clone();
+        if let Err(error) = checkpoint_store
+            .save(RunCheckpoint {
+                run_id: context.run_id,
+                session_id,
+                state: RunState::Running,
+                messages: canonical_messages.clone(),
+                provider_state: opaque_state.clone(),
+                updated_at: now_millis(),
+            })
+            .await
+        {
+            if existing_run.is_none() {
+                let _ = self
+                    .configuration
+                    .run_table
+                    .finish_failed(&context.run_id, error.to_string());
+                let _ = self.configuration.run_table.release_run(&context.run_id);
+            }
+            return Err(map_store_error(error));
+        }
+
+        let (event_sender, event_receiver) = tokio::sync::mpsc::channel(512);
+        spawn_event_forwarder(
+            self.configuration.run_table.clone(),
+            context.run_id,
+            event_sender,
+            self.configuration.event_sink.clone(),
+        );
+
+        let failure_messages = canonical_messages.clone();
+        let failure_provider_state = opaque_state.clone();
         let model_request = ModelTurnRequest {
             model: request.model.model,
-            messages: canonical_messages.clone(),
+            messages: canonical_messages,
             tools,
             session_key,
             run_id: context.run_id,
             opaque_state,
-            features: request.features.clone(),
+            features: request.features,
         };
         let table = self.configuration.run_table.clone();
         let policy = self.configuration.tool_policy.clone();
         let session_store = self.configuration.session_store.clone();
         let provider_state_store = self.configuration.provider_state_store.clone();
-        let checkpoint_store = self.configuration.checkpoint_store.clone();
         let provider_id = request.model.provider;
-        checkpoint_store
-            .save(RunCheckpoint {
-                run_id: context.run_id,
-                session_id,
-                state: RunState::Running,
-                messages: canonical_messages,
-                provider_state: model_request.opaque_state.clone(),
-                updated_at: now_millis(),
-            })
-            .await
-            .map_err(map_store_error)?;
-        let failure_messages = model_request.messages.clone();
-        let failure_provider_state = model_request.opaque_state.clone();
         tokio::spawn(async move {
             let coordinator = AgentCoordinator::for_run(table.clone(), context.run_id);
             let sink: Arc<dyn ModelEventSink> = Arc::new(RuntimeModelSink {
@@ -288,7 +309,7 @@ impl Aifluxon {
                                 state: RunState::Completed,
                                 messages: result.messages.clone(),
                                 provider_state: (!result.turn.opaque.is_null())
-                                    .then(|| result.turn.opaque.clone()),
+                                    .then_some(result.turn.opaque),
                                 updated_at: now_millis(),
                             })
                             .await?;
@@ -308,10 +329,7 @@ impl Aifluxon {
                     if error.code == aifluxon_core::ProviderErrorCode::Cancelled {
                         let _ = table.cancel(&context.run_id);
                     }
-                    let state = table
-                        .snapshot(&context.run_id)
-                        .map(|snapshot| snapshot.state)
-                        .unwrap_or(RunState::Failed);
+                    let state = table.state(&context.run_id).unwrap_or(RunState::Failed);
                     let checkpoint_state = if state == RunState::Cancelled {
                         RunState::Cancelled
                     } else {
@@ -335,7 +353,13 @@ impl Aifluxon {
                                 "{error}; additionally failed to persist the run checkpoint: {store_error}"
                             ),
                         };
-                        let _ = table.finish_provider_error(&context.run_id, error);
+                        if matches!(
+                            table.finish_provider_error(&context.run_id, error.clone()),
+                            Err(RunTableError::PendingOperations)
+                        ) {
+                            let _ = table.operations().cancel_run(&context.run_id);
+                            let _ = table.finish_provider_error(&context.run_id, error);
+                        }
                     }
                 }
             }
@@ -441,12 +465,22 @@ impl Aifluxon {
             .map_err(map_store_error)?
         {
             Some(record) => Ok(record),
-            None => self
+            None => match self
                 .configuration
                 .session_store
                 .save(SessionRecord::new(session_id))
                 .await
-                .map_err(map_store_error),
+            {
+                Ok(record) => Ok(record),
+                Err(aifluxon_runtime::StoreError::Conflict) => self
+                    .configuration
+                    .session_store
+                    .load(&session_id)
+                    .await
+                    .map_err(map_store_error)?
+                    .ok_or_else(|| map_store_error(aifluxon_runtime::StoreError::Conflict)),
+                Err(error) => Err(map_store_error(error)),
+            },
         }
     }
 
@@ -537,19 +571,6 @@ impl ModelEventSink for RuntimeModelSink {
     }
 }
 
-fn selected_tools(
-    registry: &ToolRegistry,
-    allowed: Option<&Vec<String>>,
-) -> Vec<aifluxon_core::ToolDescriptor> {
-    match allowed {
-        Some(allowed) => allowed
-            .iter()
-            .filter_map(|name| registry.resolve(name).map(|tool| tool.descriptor().clone()))
-            .collect(),
-        None => registry.descriptors(),
-    }
-}
-
 fn spawn_event_forwarder(
     table: RunTable,
     run_id: RunId,
@@ -560,30 +581,35 @@ fn spawn_event_forwarder(
     let Ok(listener) = table.event_listener(&run_id) else {
         return;
     };
+    let emit_to_sink = !sink.is_noop();
     tokio::spawn(async move {
         let mut sequence = 0;
+        let mut batch = Vec::new();
         loop {
             // Create the waiter before reading history so notify_waiters cannot be missed.
             let notified = listener.notified();
-            let events = match table.events_since(&run_id, sequence) {
-                Ok(events) => events,
-                Err(_) => return,
-            };
-            if events.is_empty() {
+            if table
+                .events_since_into(&run_id, sequence, &mut batch)
+                .is_err()
+            {
+                return;
+            }
+            if batch.is_empty() {
                 tokio::select! {
                     _ = notified => {}
                     _ = sender.closed() => return,
                 }
                 continue;
             }
-            for event in events {
+            for event in batch.drain(..) {
                 sequence = event.sequence;
-                sink.emit(event.clone());
+                if emit_to_sink {
+                    sink.emit(event.clone());
+                }
                 let terminal = event.event.terminal_state().is_some();
                 if sender.send(event).await.is_err() || terminal {
                     return;
                 }
-                tokio::task::yield_now().await;
             }
         }
     });

@@ -6,9 +6,9 @@ use aifluxon_core::{
     SessionId, ToolInvocationId,
 };
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tokio::sync::Notify;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -94,31 +94,44 @@ pub struct CancellationReport {
     pub hook_errors: Vec<String>,
 }
 
-struct RunRecord {
-    context: RunContext,
-    limits: RunLimits,
+struct RunRecordState {
     state: RunState,
-    cancellation: RunCancellationToken,
-    budget: Arc<Mutex<AgentLoopBudget>>,
     ledger: Arc<ToolLedger>,
     hooks: Vec<Arc<dyn RunCancellationHook>>,
     events: Vec<RunEventEnvelope>,
-    event_notify: Arc<Notify>,
     listeners: usize,
     released: bool,
     remove_requested: bool,
     last_event_sequence: u64,
 }
 
+struct RunEntry {
+    context: RunContext,
+    limits: RunLimits,
+    cancellation: RunCancellationToken,
+    budget: Arc<Mutex<AgentLoopBudget>>,
+    event_notify: Arc<Notify>,
+    mutable: Mutex<RunRecordState>,
+}
+
+impl RunEntry {
+    fn lock_state(&self) -> Result<MutexGuard<'_, RunRecordState>, RunTableError> {
+        self.mutable
+            .lock()
+            .map_err(|_| RunTableError::StoreUnavailable)
+    }
+}
+
 #[derive(Default)]
 struct RunTableInner {
-    runs: HashMap<RunId, RunRecord>,
+    runs: HashMap<RunId, Arc<RunEntry>>,
+    children: HashMap<RunId, Vec<RunId>>,
     terminal_runs: VecDeque<RunId>,
 }
 
 #[derive(Clone)]
 pub struct RunTable {
-    inner: Arc<Mutex<RunTableInner>>,
+    inner: Arc<RwLock<RunTableInner>>,
     operations: InMemoryOperationStore,
     terminal_capacity: usize,
 }
@@ -132,23 +145,27 @@ impl Default for RunTable {
 /// Keeps a run and its terminal events alive until the event consumer finishes.
 pub struct RunEventListener {
     table: RunTable,
-    run_id: RunId,
-    notify: Arc<Notify>,
+    entry: Arc<RunEntry>,
 }
 
 impl RunEventListener {
     pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
-        self.notify.notified()
+        self.entry.event_notify.notified()
     }
 }
 
 impl Drop for RunEventListener {
     fn drop(&mut self) {
-        if let Ok(mut inner) = self.table.lock() {
-            if let Some(record) = inner.runs.get_mut(&self.run_id) {
-                record.listeners = record.listeners.saturating_sub(1);
+        if let Ok(mut inner) = self.table.write_lock() {
+            let needs_prune = if let Ok(mut state) = self.entry.lock_state() {
+                state.listeners = state.listeners.saturating_sub(1);
+                is_terminal(state.state) && state.listeners == 0
+            } else {
+                false
+            };
+            if needs_prune {
+                let _ = self.table.prune_locked(&mut inner);
             }
-            let _ = self.table.prune_locked(&mut inner);
         }
     }
 }
@@ -167,10 +184,31 @@ impl RunTable {
         }
     }
 
-    fn lock(&self) -> Result<MutexGuard<'_, RunTableInner>, RunTableError> {
+    fn read_lock(&self) -> Result<RwLockReadGuard<'_, RunTableInner>, RunTableError> {
         self.inner
-            .lock()
+            .read()
             .map_err(|_| RunTableError::StoreUnavailable)
+    }
+
+    fn write_lock(&self) -> Result<RwLockWriteGuard<'_, RunTableInner>, RunTableError> {
+        self.inner
+            .write()
+            .map_err(|_| RunTableError::StoreUnavailable)
+    }
+
+    fn entry(&self, run_id: &RunId) -> Result<Arc<RunEntry>, RunTableError> {
+        self.read_lock()?
+            .runs
+            .get(run_id)
+            .cloned()
+            .ok_or(RunTableError::UnknownRun)
+    }
+
+    pub fn state(&self, run_id: &RunId) -> Result<RunState, RunTableError> {
+        let inner = self.read_lock()?;
+        let entry = inner.runs.get(run_id).ok_or(RunTableError::UnknownRun)?;
+        let state = entry.lock_state()?.state;
+        Ok(state)
     }
 
     pub fn start(
@@ -199,91 +237,97 @@ impl RunTable {
             run_id: context.run_id,
             event: RunEvent::RunStarted { context },
         };
-        let mut inner = self.lock()?;
-        if inner.runs.contains_key(&context.run_id) {
-            return Err(RunTableError::IdentifierCollision);
-        }
-        inner.runs.insert(
-            context.run_id,
-            RunRecord {
-                context,
-                limits,
+        let entry = Arc::new(RunEntry {
+            context,
+            limits,
+            cancellation: RunCancellationToken::default(),
+            budget: Arc::new(Mutex::new(AgentLoopBudget::from_run_limits(limits))),
+            event_notify: Arc::new(Notify::new()),
+            mutable: Mutex::new(RunRecordState {
                 state: RunState::Running,
-                cancellation: RunCancellationToken::default(),
-                budget: Arc::new(Mutex::new(AgentLoopBudget::from_run_limits(limits))),
                 ledger: Arc::new(ToolLedger::new()),
                 hooks: Vec::new(),
                 events: vec![started],
-                event_notify: Arc::new(Notify::new()),
                 listeners: 0,
                 released: false,
                 remove_requested: false,
                 last_event_sequence: 1,
-            },
-        );
-        drop(inner);
-        self.wake_event_waiters(&context.run_id);
+            }),
+        });
+        {
+            let mut inner = self.write_lock()?;
+            if inner.runs.contains_key(&context.run_id) {
+                return Err(RunTableError::IdentifierCollision);
+            }
+            inner.runs.insert(context.run_id, Arc::clone(&entry));
+            if let Some(parent_id) = context.parent_run_id {
+                inner
+                    .children
+                    .entry(parent_id)
+                    .or_default()
+                    .push(context.run_id);
+            }
+        }
+        entry.event_notify.notify_waiters();
         Ok(context)
     }
 
     pub fn event_listener(&self, run_id: &RunId) -> Result<RunEventListener, RunTableError> {
-        let mut inner = self.lock()?;
-        let record = inner
-            .runs
-            .get_mut(run_id)
-            .ok_or(RunTableError::UnknownRun)?;
-        record.listeners += 1;
+        let entry = self.entry(run_id)?;
+        entry.lock_state()?.listeners += 1;
         Ok(RunEventListener {
             table: self.clone(),
-            run_id: *run_id,
-            notify: record.event_notify.clone(),
+            entry,
         })
-    }
-
-    fn wake_event_waiters(&self, run_id: &RunId) {
-        if let Ok(inner) = self.lock() {
-            if let Some(record) = inner.runs.get(run_id) {
-                record.event_notify.notify_waiters();
-            }
-        }
     }
 
     /// Reclaims event/tool history once consumers drain, retaining a lightweight snapshot
     /// until bounded terminal retention evicts it.
     pub fn release_run(&self, run_id: &RunId) -> Result<(), RunTableError> {
-        let mut inner = self.lock()?;
-        inner
+        let mut inner = self.write_lock()?;
+        let entry = inner
             .runs
-            .get_mut(run_id)
-            .ok_or(RunTableError::UnknownRun)?
-            .released = true;
-        self.prune_locked(&mut inner)?;
+            .get(run_id)
+            .cloned()
+            .ok_or(RunTableError::UnknownRun)?;
+        let should_prune = {
+            let mut state = entry.lock_state()?;
+            state.released = true;
+            is_terminal(state.state) && state.listeners == 0
+        };
+        if should_prune {
+            self.prune_locked(&mut inner)?;
+        }
         Ok(())
     }
 
     /// Removes a terminal run, or defers removal until its event consumers finish.
     pub fn remove_terminal_run(&self, run_id: &RunId) -> Result<bool, RunTableError> {
-        let mut inner = self.lock()?;
-        let record = inner
+        let mut inner = self.write_lock()?;
+        let entry = inner
             .runs
-            .get_mut(run_id)
+            .get(run_id)
+            .cloned()
             .ok_or(RunTableError::UnknownRun)?;
-        if !is_terminal(record.state) {
-            return Ok(false);
+        {
+            let mut state = entry.lock_state()?;
+            if !is_terminal(state.state) {
+                return Ok(false);
+            }
+            state.remove_requested = true;
         }
-        record.remove_requested = true;
         self.prune_locked(&mut inner)?;
         Ok(!inner.runs.contains_key(run_id))
     }
 
     pub fn prune_terminal_runs(&self) -> Result<usize, RunTableError> {
-        let mut inner = self.lock()?;
+        let mut inner = self.write_lock()?;
         self.prune_locked(&mut inner)
     }
 
     fn prune_locked(&self, inner: &mut RunTableInner) -> Result<usize, RunTableError> {
         let mut removed = 0;
-        let mut retained = VecDeque::new();
+        let mut retained = VecDeque::with_capacity(inner.terminal_runs.len());
         let mut unpinned = inner
             .terminal_runs
             .iter()
@@ -291,28 +335,41 @@ impl RunTable {
                 inner
                     .runs
                     .get(id)
-                    .is_some_and(|record| record.listeners == 0)
+                    .is_some_and(|entry| entry.lock_state().is_ok_and(|state| state.listeners == 0))
             })
             .count();
         while let Some(run_id) = inner.terminal_runs.pop_front() {
-            let Some(record) = inner.runs.get(&run_id) else {
+            let Some(entry) = inner.runs.get(&run_id).cloned() else {
                 continue;
             };
             let over_capacity = unpinned > self.terminal_capacity;
-            if record.listeners == 0
-                && (record.remove_requested || over_capacity)
+            let (listeners, released, remove_requested) = {
+                let state = entry.lock_state()?;
+                (state.listeners, state.released, state.remove_requested)
+            };
+            if listeners == 0
+                && (remove_requested || over_capacity)
                 && self.operations.remove_terminal_run(&run_id)?
             {
                 inner.runs.remove(&run_id);
+                inner.children.remove(&run_id);
+                if let Some(parent_id) = entry.context.parent_run_id {
+                    if let Some(siblings) = inner.children.get_mut(&parent_id) {
+                        siblings.retain(|child| child != &run_id);
+                        if siblings.is_empty() {
+                            inner.children.remove(&parent_id);
+                        }
+                    }
+                }
                 unpinned = unpinned.saturating_sub(1);
                 removed += 1;
             } else {
-                if record.listeners == 0 && record.released {
+                if listeners == 0 && released {
                     self.operations.clear_terminal_run_records(&run_id)?;
-                    let record = inner.runs.get_mut(&run_id).expect("retained run");
-                    if !record.events.is_empty() {
-                        record.events = Vec::new();
-                        record.ledger = Arc::new(ToolLedger::new());
+                    let mut state = entry.lock_state()?;
+                    if !state.events.is_empty() {
+                        state.events = Vec::new();
+                        state.ledger = Arc::new(ToolLedger::new());
                     }
                 }
                 retained.push_back(run_id);
@@ -323,34 +380,22 @@ impl RunTable {
     }
 
     pub fn contains(&self, run_id: &RunId) -> Result<bool, RunTableError> {
-        Ok(self.lock()?.runs.contains_key(run_id))
+        Ok(self.read_lock()?.runs.contains_key(run_id))
     }
 
     pub fn context(&self, run_id: &RunId) -> Result<RunContext, RunTableError> {
-        self.lock()?
-            .runs
-            .get(run_id)
-            .map(|record| record.context)
-            .ok_or(RunTableError::UnknownRun)
+        Ok(self.entry(run_id)?.context)
     }
 
     pub fn cancellation_token(
         &self,
         run_id: &RunId,
     ) -> Result<RunCancellationToken, RunTableError> {
-        self.lock()?
-            .runs
-            .get(run_id)
-            .map(|record| record.cancellation.clone())
-            .ok_or(RunTableError::UnknownRun)
+        Ok(self.entry(run_id)?.cancellation.clone())
     }
 
     pub fn limits(&self, run_id: &RunId) -> Result<RunLimits, RunTableError> {
-        self.lock()?
-            .runs
-            .get(run_id)
-            .map(|record| record.limits)
-            .ok_or(RunTableError::UnknownRun)
+        Ok(self.entry(run_id)?.limits)
     }
 
     pub fn register_cancellation_hook(
@@ -358,15 +403,12 @@ impl RunTable {
         run_id: &RunId,
         hook: Arc<dyn RunCancellationHook>,
     ) -> Result<(), RunTableError> {
-        let mut inner = self.lock()?;
-        let record = inner
-            .runs
-            .get_mut(run_id)
-            .ok_or(RunTableError::UnknownRun)?;
-        if is_terminal(record.state) {
+        let entry = self.entry(run_id)?;
+        let mut state = entry.lock_state()?;
+        if is_terminal(state.state) {
             return Err(RunTableError::RunTerminal);
         }
-        record.hooks.push(hook);
+        state.hooks.push(hook);
         Ok(())
     }
 
@@ -377,55 +419,57 @@ impl RunTable {
     pub fn set_state(&self, run_id: &RunId, state: RunState) -> Result<u64, RunTableError> {
         if is_terminal(state) {
             return Err(RunTableError::InvalidTransition {
-                from: self.snapshot(run_id)?.state,
+                from: self.state(run_id)?,
                 to: state,
             });
         }
-        let mut inner = self.lock()?;
-        let record = inner
-            .runs
-            .get_mut(run_id)
-            .ok_or(RunTableError::UnknownRun)?;
-        if is_terminal(record.state) {
-            return Err(RunTableError::RunTerminal);
-        }
-        if !matches!(
-            (record.state, state),
-            (RunState::Running, RunState::Running)
-                | (RunState::Running, RunState::AwaitingOperation)
-                | (RunState::AwaitingOperation, RunState::AwaitingOperation)
-                | (RunState::AwaitingOperation, RunState::Running)
-        ) {
-            return Err(RunTableError::InvalidTransition {
-                from: record.state,
-                to: state,
-            });
-        }
-        record.state = state;
-        let sequence = append_event(record, RunEvent::StateChanged { state })?;
-        drop(inner);
-        self.wake_event_waiters(run_id);
+        let inner = self.read_lock()?;
+        let entry = inner.runs.get(run_id).ok_or(RunTableError::UnknownRun)?;
+        let sequence = {
+            let mut record = entry.lock_state()?;
+            if is_terminal(record.state) {
+                return Err(RunTableError::RunTerminal);
+            }
+            if !matches!(
+                (record.state, state),
+                (RunState::Running, RunState::Running)
+                    | (RunState::Running, RunState::AwaitingOperation)
+                    | (RunState::AwaitingOperation, RunState::AwaitingOperation)
+                    | (RunState::AwaitingOperation, RunState::Running)
+            ) {
+                return Err(RunTableError::InvalidTransition {
+                    from: record.state,
+                    to: state,
+                });
+            }
+            record.state = state;
+            append_event(
+                &mut record,
+                entry.context.run_id,
+                RunEvent::StateChanged { state },
+            )?
+        };
+        entry.event_notify.notify_waiters();
         Ok(sequence)
     }
 
     pub fn emit(&self, run_id: &RunId, event: RunEvent) -> Result<u64, RunTableError> {
         if event.terminal_state().is_some() || matches!(event, RunEvent::RunStarted { .. }) {
             return Err(RunTableError::InvalidTransition {
-                from: self.snapshot(run_id)?.state,
+                from: self.state(run_id)?,
                 to: event.terminal_state().unwrap_or(RunState::Running),
             });
         }
-        let mut inner = self.lock()?;
-        let record = inner
-            .runs
-            .get_mut(run_id)
-            .ok_or(RunTableError::UnknownRun)?;
-        if is_terminal(record.state) {
-            return Err(RunTableError::RunTerminal);
-        }
-        let sequence = append_event(record, event)?;
-        drop(inner);
-        self.wake_event_waiters(run_id);
+        let inner = self.read_lock()?;
+        let entry = inner.runs.get(run_id).ok_or(RunTableError::UnknownRun)?;
+        let sequence = {
+            let mut record = entry.lock_state()?;
+            if is_terminal(record.state) {
+                return Err(RunTableError::RunTerminal);
+            }
+            append_event(&mut record, entry.context.run_id, event)?
+        };
+        entry.event_notify.notify_waiters();
         Ok(sequence)
     }
 
@@ -466,56 +510,58 @@ impl RunTable {
     }
 
     fn finish(&self, run_id: &RunId, event: RunEvent) -> Result<u64, RunTableError> {
-        if self
-            .operations
-            .snapshot(run_id)?
-            .iter()
-            .any(|snapshot| !snapshot.state.is_terminal())
-        {
-            return Err(RunTableError::PendingOperations);
-        }
         let state = event
             .terminal_state()
             .expect("finish accepts only terminal events");
-        let sequence = {
-            let mut inner = self.lock()?;
-            let record = inner
+        let (entry, sequence) = {
+            let mut inner = self.write_lock()?;
+            let entry = inner
                 .runs
-                .get_mut(run_id)
+                .get(run_id)
+                .cloned()
                 .ok_or(RunTableError::UnknownRun)?;
-            if is_terminal(record.state) {
-                return Err(RunTableError::RunTerminal);
-            }
-            record.state = state;
-            record.hooks.clear();
-            let sequence = append_event(record, event)?;
+            let sequence = {
+                let mut record = entry.lock_state()?;
+                if is_terminal(record.state) {
+                    return Err(RunTableError::RunTerminal);
+                }
+                if !self.operations.try_mark_run_terminal_if_idle(run_id)? {
+                    return Err(RunTableError::PendingOperations);
+                }
+                record.state = state;
+                record.hooks.clear();
+                append_event(&mut record, entry.context.run_id, event)?
+            };
             inner.terminal_runs.push_back(*run_id);
-            sequence
+            self.prune_locked(&mut inner)?;
+            (entry, sequence)
         };
-        self.wake_event_waiters(run_id);
-        self.operations.mark_run_terminal(run_id)?;
-        self.prune_terminal_runs()?;
+        entry.event_notify.notify_waiters();
         Ok(sequence)
     }
 
     pub fn cancel(&self, run_id: &RunId) -> Result<CancellationReport, RunTableError> {
-        let hooks = {
-            let mut inner = self.lock()?;
-            let record = inner
+        let (entry, hooks, last_event_sequence) = {
+            let mut inner = self.write_lock()?;
+            let entry = inner
                 .runs
-                .get_mut(run_id)
+                .get(run_id)
+                .cloned()
                 .ok_or(RunTableError::UnknownRun)?;
-            if is_terminal(record.state) {
-                return Err(RunTableError::RunTerminal);
-            }
-            record.state = RunState::Cancelled;
-            record.cancellation.cancel();
-            append_event(record, RunEvent::Cancelled)?;
-            let hooks = std::mem::take(&mut record.hooks);
+            let (hooks, last_event_sequence) = {
+                let mut record = entry.lock_state()?;
+                if is_terminal(record.state) {
+                    return Err(RunTableError::RunTerminal);
+                }
+                record.state = RunState::Cancelled;
+                entry.cancellation.cancel();
+                let seq = append_event(&mut record, entry.context.run_id, RunEvent::Cancelled)?;
+                (std::mem::take(&mut record.hooks), seq)
+            };
             inner.terminal_runs.push_back(*run_id);
-            hooks
+            (entry, hooks, last_event_sequence)
         };
-        self.wake_event_waiters(run_id);
+        entry.event_notify.notify_waiters();
         self.operations.cancel_run(run_id)?;
         let mut hook_errors = Vec::new();
         for hook in hooks {
@@ -524,7 +570,12 @@ impl RunTable {
             }
         }
         let report = CancellationReport {
-            snapshot: self.snapshot(run_id)?,
+            snapshot: CanonicalRunSnapshot {
+                context: entry.context,
+                state: RunState::Cancelled,
+                last_event_sequence,
+                pending_operations: self.operations.snapshot(run_id)?,
+            },
             hook_errors,
         };
         self.prune_terminal_runs()?;
@@ -535,21 +586,22 @@ impl RunTable {
         &self,
         root_run_id: &RunId,
     ) -> Result<Vec<CancellationReport>, RunTableError> {
-        if !self.contains(root_run_id)? {
-            return Err(RunTableError::UnknownRun);
-        }
         let targets = {
-            let inner = self.lock()?;
+            let inner = self.read_lock()?;
+            if !inner.runs.contains_key(root_run_id) {
+                return Err(RunTableError::UnknownRun);
+            }
             let mut pending = vec![*root_run_id];
+            let mut visited = HashSet::new();
             let mut targets = Vec::new();
             while let Some(parent) = pending.pop() {
-                if targets.contains(&parent) {
+                if !visited.insert(parent) {
                     continue;
                 }
                 targets.push(parent);
-                pending.extend(inner.runs.values().filter_map(|record| {
-                    (record.context.parent_run_id == Some(parent)).then_some(record.context.run_id)
-                }));
+                if let Some(children) = inner.children.get(&parent) {
+                    pending.extend(children.iter().copied());
+                }
             }
             targets
         };
@@ -557,7 +609,7 @@ impl RunTable {
         for target in targets {
             match self.cancel(&target) {
                 Ok(report) => reports.push(report),
-                Err(RunTableError::RunTerminal) => {}
+                Err(RunTableError::RunTerminal | RunTableError::UnknownRun) => {}
                 Err(error) => return Err(error),
             }
         }
@@ -587,11 +639,7 @@ impl RunTable {
     }
 
     fn budget(&self, run_id: &RunId) -> Result<Arc<Mutex<AgentLoopBudget>>, RunTableError> {
-        self.lock()?
-            .runs
-            .get(run_id)
-            .map(|record| record.budget.clone())
-            .ok_or(RunTableError::UnknownRun)
+        Ok(Arc::clone(&self.entry(run_id)?.budget))
     }
 
     pub fn execute_tool_once(
@@ -614,22 +662,18 @@ impl RunTable {
         run_id: &RunId,
         invocation_id: &ToolInvocationId,
     ) -> Result<Option<Value>, RunTableError> {
-        let ledger = self
-            .lock()?
-            .runs
-            .get(run_id)
-            .map(|record| record.ledger.clone())
-            .ok_or(RunTableError::UnknownRun)?;
+        let entry = self.entry(run_id)?;
+        let ledger = Arc::clone(&entry.lock_state()?.ledger);
         Ok(ledger.get(invocation_id).map(|result| result.value))
     }
 
     pub(crate) fn tool_ledger(&self, run_id: &RunId) -> Result<Arc<ToolLedger>, RunTableError> {
-        let inner = self.lock()?;
-        let record = inner.runs.get(run_id).ok_or(RunTableError::UnknownRun)?;
+        let entry = self.entry(run_id)?;
+        let record = entry.lock_state()?;
         if is_terminal(record.state) {
             return Err(RunTableError::RunTerminal);
         }
-        Ok(record.ledger.clone())
+        Ok(Arc::clone(&record.ledger))
     }
 
     pub fn record_tool_result(
@@ -644,12 +688,8 @@ impl RunTable {
     }
 
     pub fn tool_execution_count(&self, run_id: &RunId) -> Result<usize, RunTableError> {
-        let ledger = self
-            .lock()?
-            .runs
-            .get(run_id)
-            .map(|record| record.ledger.clone())
-            .ok_or(RunTableError::UnknownRun)?;
+        let entry = self.entry(run_id)?;
+        let ledger = Arc::clone(&entry.lock_state()?.ledger);
         Ok(ledger.execution_count())
     }
 
@@ -663,13 +703,13 @@ impl RunTable {
     }
 
     pub fn snapshot(&self, run_id: &RunId) -> Result<CanonicalRunSnapshot, RunTableError> {
-        let (context, state, last_event_sequence) = {
-            let inner = self.lock()?;
-            let record = inner.runs.get(run_id).ok_or(RunTableError::UnknownRun)?;
-            (record.context, record.state, record.last_event_sequence)
+        let entry = self.entry(run_id)?;
+        let (state, last_event_sequence) = {
+            let record = entry.lock_state()?;
+            (record.state, record.last_event_sequence)
         };
         Ok(CanonicalRunSnapshot {
-            context,
+            context: entry.context,
             state,
             last_event_sequence,
             pending_operations: self.operations.snapshot(run_id)?,
@@ -681,18 +721,49 @@ impl RunTable {
         run_id: &RunId,
         sequence: u64,
     ) -> Result<Vec<RunEventEnvelope>, RunTableError> {
-        let inner = self.lock()?;
-        let record = inner.runs.get(run_id).ok_or(RunTableError::UnknownRun)?;
-        Ok(record
-            .events
-            .iter()
-            .filter(|event| event.sequence > sequence)
-            .cloned()
-            .collect())
+        let mut out = Vec::new();
+        self.events_since_into(run_id, sequence, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn events_since_into(
+        &self,
+        run_id: &RunId,
+        sequence: u64,
+        out: &mut Vec<RunEventEnvelope>,
+    ) -> Result<(), RunTableError> {
+        out.clear();
+        let inner = self.read_lock()?;
+        let entry = inner.runs.get(run_id).ok_or(RunTableError::UnknownRun)?;
+        let record = entry.lock_state()?;
+        let events = &record.events;
+        let Some(last) = events.last() else {
+            return Ok(());
+        };
+        if sequence >= last.sequence {
+            return Ok(());
+        }
+        let first_seq = events[0].sequence;
+        let start = if sequence < first_seq {
+            0
+        } else {
+            let direct = (sequence - first_seq + 1) as usize;
+            if direct > 0 && direct <= events.len() && events[direct - 1].sequence == sequence {
+                direct
+            } else {
+                events.partition_point(|event| event.sequence <= sequence)
+            }
+        };
+        out.extend_from_slice(&events[start..]);
+        Ok(())
     }
 }
 
-fn append_event(record: &mut RunRecord, event: RunEvent) -> Result<u64, RunTableError> {
+fn append_event(
+    record: &mut RunRecordState,
+    run_id: RunId,
+    event: RunEvent,
+) -> Result<u64, RunTableError> {
     if record
         .events
         .last()
@@ -704,7 +775,7 @@ fn append_event(record: &mut RunRecord, event: RunEvent) -> Result<u64, RunTable
     record.last_event_sequence = sequence;
     record.events.push(RunEventEnvelope {
         sequence,
-        run_id: record.context.run_id,
+        run_id,
         event,
     });
     Ok(sequence)
@@ -756,7 +827,7 @@ mod tests {
             finished.push(id);
         }
         assert!(table.contains(&active).unwrap());
-        assert_eq!(table.lock().unwrap().runs.len(), 3);
+        assert_eq!(table.read_lock().unwrap().runs.len(), 3);
         for id in &finished[..6] {
             assert_eq!(table.snapshot(id), Err(RunTableError::UnknownRun));
         }

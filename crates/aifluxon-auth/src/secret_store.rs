@@ -1,7 +1,7 @@
 use crate::error::AuthError;
 use crate::secret::SecretString;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::RwLock;
 
 pub trait SecretStore: Send + Sync {
     fn get(&self, key: &str) -> Result<Option<SecretString>, AuthError>;
@@ -11,7 +11,7 @@ pub trait SecretStore: Send + Sync {
 
 #[derive(Default)]
 pub struct MemorySecretStore {
-    values: Mutex<HashMap<String, String>>,
+    values: RwLock<HashMap<String, SecretString>>,
 }
 
 impl MemorySecretStore {
@@ -24,22 +24,22 @@ impl SecretStore for MemorySecretStore {
     fn get(&self, key: &str) -> Result<Option<SecretString>, AuthError> {
         let values = self
             .values
-            .lock()
+            .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Ok(values.get(key).cloned().map(SecretString::new))
+        Ok(values.get(key).cloned())
     }
 
     fn set(&self, key: &str, value: &SecretString) -> Result<(), AuthError> {
         self.values
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(key.to_string(), value.expose().to_string());
+            .insert(key.to_string(), value.clone());
         Ok(())
     }
 
     fn delete(&self, key: &str) -> Result<(), AuthError> {
         self.values
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(key);
         Ok(())

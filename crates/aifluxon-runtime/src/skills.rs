@@ -71,23 +71,23 @@ impl SkillRegistry {
             active_skills: self.active.clone(),
             ..Default::default()
         };
-        let mut instructions = HashSet::new();
-        let mut tools = HashSet::new();
-        let mut capabilities = HashSet::new();
+        let mut instructions: HashSet<&str> = HashSet::new();
+        let mut tools: HashSet<&str> = HashSet::new();
+        let mut capabilities: HashSet<&CapabilityId> = HashSet::new();
         for id in &self.active {
             if let Some(skill) = self.skills.get(id) {
                 for instruction in &skill.contribution.instructions {
-                    if instructions.insert(instruction.clone()) {
+                    if instructions.insert(instruction.as_str()) {
                         merged.instructions.push(instruction.clone());
                     }
                 }
                 for tool in &skill.contribution.tools {
-                    if tools.insert(tool.clone()) {
+                    if tools.insert(tool.as_str()) {
                         merged.tools.push(tool.clone());
                     }
                 }
                 for capability in &skill.contribution.required_capabilities {
-                    if capabilities.insert(capability.clone()) {
+                    if capabilities.insert(capability) {
                         merged.required_capabilities.push(capability.clone());
                     }
                 }

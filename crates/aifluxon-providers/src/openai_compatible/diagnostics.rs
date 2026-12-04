@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 pub(super) struct StreamDiagnostics {
+    enabled: bool,
     span: tracing::Span,
     started: Instant,
     protocol: &'static str,
@@ -35,9 +36,19 @@ pub(super) fn failure_code(error: &ProviderError) -> &str {
 }
 
 impl StreamDiagnostics {
+    pub(super) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     pub(super) fn new(mode: OpenAiApiMode) -> Self {
+        let enabled = tracing::enabled!(tracing::Level::INFO);
         Self {
-            span: tracing::Span::current(),
+            enabled,
+            span: if enabled {
+                tracing::Span::current()
+            } else {
+                tracing::Span::none()
+            },
             started: Instant::now(),
             protocol: match mode {
                 OpenAiApiMode::Responses => "responses",
@@ -75,6 +86,9 @@ impl StreamDiagnostics {
         content_type: Option<&str>,
         retry_after_ms: Option<u64>,
     ) {
+        if !self.enabled {
+            return;
+        }
         self.http_status = Some(status);
         self.headers_ms = Some(self.elapsed_ms());
         self.phase = "reading_body";
@@ -99,6 +113,9 @@ impl StreamDiagnostics {
     }
 
     pub(super) fn chunk(&mut self, bytes: usize) {
+        if !self.enabled {
+            return;
+        }
         if self.phase == "awaiting_headers" {
             self.phase = "reading_body";
         }
@@ -120,6 +137,9 @@ impl StreamDiagnostics {
     }
 
     pub(super) fn observe(&mut self, value: &Value) {
+        if !self.enabled {
+            return;
+        }
         self.events = self.events.saturating_add(1);
         let kind = value
             .get("type")
@@ -134,12 +154,15 @@ impl StreamDiagnostics {
         } else {
             "unknown"
         };
-        let key = if self.event_counts.contains_key(safe_kind) || self.event_counts.len() < 32 {
-            safe_kind
+        if let Some(count) = self.event_counts.get_mut(safe_kind) {
+            *count += 1;
+        } else if self.event_counts.len() < 32 {
+            self.event_counts.insert(safe_kind.to_string(), 1);
+        } else if let Some(count) = self.event_counts.get_mut("other") {
+            *count += 1;
         } else {
-            "other"
-        };
-        *self.event_counts.entry(key.into()).or_default() += 1;
+            self.event_counts.insert("other".to_string(), 1);
+        }
         if let Some(delta) = value.get("delta").and_then(Value::as_str) {
             match kind {
                 "response.output_text.delta" | "response.refusal.delta" => {
@@ -151,7 +174,11 @@ impl StreamDiagnostics {
                 _ => {}
             }
         }
-        if let Some(choice) = value.pointer("/choices/0") {
+        if let Some(choice) = value
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|choices| choices.first())
+        {
             if let Some(delta) = choice.get("delta") {
                 self.visible_delta_bytes += delta
                     .get("content")
@@ -164,10 +191,19 @@ impl StreamDiagnostics {
                     .and_then(Value::as_str)
                     .map(str::len)
                     .unwrap_or(0) as u64;
-            }
-            if let Some(calls) = choice
-                .pointer("/delta/tool_calls")
-                .or_else(|| choice.pointer("/message/tool_calls"))
+                if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                    for (position, call) in calls.iter().enumerate() {
+                        self.tool(
+                            call.get("index")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(position as u64),
+                            call,
+                        );
+                    }
+                }
+            } else if let Some(calls) = choice
+                .get("message")
+                .and_then(|message| message.get("tool_calls"))
                 .and_then(Value::as_array)
             {
                 for (position, call) in calls.iter().enumerate() {
@@ -234,7 +270,7 @@ impl StreamDiagnostics {
             .unwrap_or_default();
         let name = item
             .get("name")
-            .or_else(|| item.pointer("/function/name"))
+            .or_else(|| item.get("function").and_then(|f| f.get("name")))
             .and_then(Value::as_str)
             .unwrap_or_default();
         if !self.tool_slots.contains_key(&slot) && self.tool_slots.len() >= 512 {
@@ -257,6 +293,9 @@ impl StreamDiagnostics {
     }
 
     fn detail(&mut self, kind: &str, value: &Value) {
+        if !self.enabled {
+            return;
+        }
         if self.detail_count >= 128 {
             self.omitted_details += 1;
             return;
@@ -264,7 +303,7 @@ impl StreamDiagnostics {
         self.detail_count += 1;
         let args = value
             .get("arguments")
-            .or_else(|| value.pointer("/function/arguments"));
+            .or_else(|| value.get("function").and_then(|f| f.get("arguments")));
         let args_state = match args {
             None => "absent",
             Some(Value::String(arguments)) => match serde_json::from_str::<Value>(arguments) {
@@ -282,10 +321,10 @@ impl StreamDiagnostics {
                 "end_turn_present": value.get("end_turn").is_some(),
             "item_type": value.get("type").and_then(Value::as_str).map(|value| value.chars().take(96).collect::<String>()),
             "call_id": value.get("call_id").or_else(|| value.get("id")).and_then(Value::as_str).map(|value| value.chars().take(160).collect::<String>()),
-            "tool_name": value.get("name").or_else(|| value.pointer("/function/name")).and_then(Value::as_str).map(|value| value.chars().take(128).collect::<String>()),
-            "args_bytes": value.get("arguments").or_else(|| value.pointer("/function/arguments")).and_then(Value::as_str).map(str::len),
+            "tool_name": value.get("name").or_else(|| value.get("function").and_then(|f| f.get("name"))).and_then(Value::as_str).map(|value| value.chars().take(128).collect::<String>()),
+            "args_bytes": args.and_then(Value::as_str).map(str::len),
             "output_count": value.get("output").and_then(Value::as_array).map(Vec::len),
-            "incomplete_reason": value.pointer("/incomplete_details/reason").and_then(Value::as_str).map(|value| value.chars().take(96).collect::<String>()),
+            "incomplete_reason": value.get("incomplete_details").and_then(|d| d.get("reason")).and_then(Value::as_str).map(|value| value.chars().take(96).collect::<String>()),
         });
         tracing::info!(category = "agent", component = "agent.provider",
             event_code = "PROVIDER_WIRE_STATE", outcome = "observed", wire_kind = kind,
@@ -294,7 +333,9 @@ impl StreamDiagnostics {
 
     pub(super) fn fail(&mut self, error: &ProviderError) {
         self.outcome = "failed";
-        self.failure_code = failure_code(error).to_string();
+        if self.enabled {
+            self.failure_code = failure_code(error).to_string();
+        }
     }
 
     pub(super) fn http_error(&mut self) {
@@ -327,6 +368,9 @@ impl StreamDiagnostics {
 
 impl Drop for StreamDiagnostics {
     fn drop(&mut self) {
+        if !self.enabled {
+            return;
+        }
         self.span.in_scope(|| {
             tracing::info!(category = "agent", component = "agent.provider",
             event_code = "PROVIDER_STREAM_SUMMARY", outcome = self.outcome,

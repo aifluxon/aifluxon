@@ -139,9 +139,26 @@ def is_terminal(event: Event) -> bool:
 
 
 def event_from_payload(payload: Mapping[str, Any]) -> Event:
-    sequence = int(payload["sequence"])
-    run_id = str(payload["run_id"])
-    event_type = str(payload.get("type") or "")
+    raw_seq = payload["sequence"]
+    sequence = raw_seq if type(raw_seq) is int else int(raw_seq)
+    raw_run_id = payload["run_id"]
+    run_id = raw_run_id if type(raw_run_id) is str else str(raw_run_id)
+    raw_type = payload.get("type")
+    event_type = raw_type if type(raw_type) is str else str(raw_type or "")
+    if event_type == "text_delta":
+        delta = payload.get("delta")
+        return TextDelta(
+            sequence=sequence,
+            run_id=run_id,
+            delta=delta if type(delta) is str else str(delta or ""),
+        )
+    if event_type == "reasoning_delta":
+        delta = payload.get("delta")
+        return ReasoningDelta(
+            sequence=sequence,
+            run_id=run_id,
+            delta=delta if type(delta) is str else str(delta or ""),
+        )
     if event_type == "run_started":
         return RunStarted(
             sequence=sequence,
@@ -151,12 +168,6 @@ def event_from_payload(payload: Mapping[str, Any]) -> Event:
         )
     if event_type == "state_changed":
         return StateChanged(sequence=sequence, run_id=run_id, state=str(payload.get("state") or ""))
-    if event_type == "text_delta":
-        return TextDelta(sequence=sequence, run_id=run_id, delta=str(payload.get("delta") or ""))
-    if event_type == "reasoning_delta":
-        return ReasoningDelta(
-            sequence=sequence, run_id=run_id, delta=str(payload.get("delta") or "")
-        )
     if event_type == "tool_started":
         return ToolStarted(
             sequence=sequence,

@@ -449,21 +449,31 @@ impl OpenAiCompatibleProvider {
         }
     }
 
-    fn wrap_family_sink(
-        &self,
-        sink: Arc<dyn ModelEventSink>,
-    ) -> (
-        Arc<dyn ModelEventSink>,
-        Option<Arc<crate::kimi::ThinkTagSink>>,
-    ) {
+    fn wrap_family_sink(&self, sink: Arc<dyn ModelEventSink>) -> FamilyWrappedSink {
         match self.config.family {
-            ApiFamily::Qwen => (Arc::new(crate::qwen::SummaryFilterSink::new(sink)), None),
+            ApiFamily::Qwen => {
+                let qwen = Arc::new(crate::qwen::SummaryFilterSink::new(sink));
+                let sink: Arc<dyn ModelEventSink> = qwen.clone();
+                FamilyWrappedSink {
+                    sink,
+                    kimi_think: None,
+                    qwen_summary: Some(qwen),
+                }
+            }
             ApiFamily::Kimi => {
                 let think = Arc::new(crate::kimi::ThinkTagSink::new(sink));
                 let sink: Arc<dyn ModelEventSink> = think.clone();
-                (sink, Some(think))
+                FamilyWrappedSink {
+                    sink,
+                    kimi_think: Some(think),
+                    qwen_summary: None,
+                }
             }
-            _ => (sink, None),
+            _ => FamilyWrappedSink {
+                sink,
+                kimi_think: None,
+                qwen_summary: None,
+            },
         }
     }
 
@@ -502,9 +512,11 @@ impl OpenAiCompatibleProvider {
         );
         if !(200..300).contains(&head.status) {
             diagnostics.http_error();
-            // These statuses need no response text. Do not wait for an error
-            // body's EOF before refreshing credentials or respecting backoff.
-            if head.status == 401 || crate::common::is_retryable_http_status(head.status) {
+            // Do not wait for an error body's EOF before refreshing OAuth credentials
+            // or respecting retryable backoff.
+            if (head.status == 401 && self.config.credential_source.supports_refresh())
+                || crate::common::is_retryable_http_status(head.status)
+            {
                 return Ok((head.status, String::new(), None, head.retry_after));
             }
             let mut raw = Vec::new();
@@ -529,7 +541,11 @@ impl OpenAiCompatibleProvider {
                 head.retry_after,
             ));
         }
-        let (sink, kimi_think) = self.wrap_family_sink(sink);
+        let FamilyWrappedSink {
+            sink,
+            kimi_think,
+            qwen_summary,
+        } = self.wrap_family_sink(sink);
         let mut decoder = LiveStreamDecoder::with_diagnostics(
             mode,
             self.config.allow_cumulative_delta,
@@ -542,6 +558,7 @@ impl OpenAiCompatibleProvider {
         if self.config.family == ApiFamily::Gemini {
             decoder = decoder.with_gemini_contract();
         }
+        let mut applied_since_yield: usize = 0;
         while let Some(chunk) = chunks.next().await {
             let chunk = match chunk {
                 Ok(chunk) => chunk,
@@ -555,7 +572,11 @@ impl OpenAiCompatibleProvider {
                 break;
             }
             if applied > 0 {
-                tokio::task::yield_now().await;
+                applied_since_yield += applied;
+                if applied_since_yield >= 16 {
+                    applied_since_yield = 0;
+                    tokio::task::yield_now().await;
+                }
             }
         }
         let mut turn = decoder.finish(sink.as_ref())?;
@@ -563,7 +584,8 @@ impl OpenAiCompatibleProvider {
             think.flush();
             crate::kimi::apply_think_tags_to_turn(&mut turn);
         }
-        if self.config.family == ApiFamily::Qwen {
+        if let Some(summary) = qwen_summary {
+            summary.flush();
             crate::qwen::apply_summary_to_turn(&mut turn);
         }
         Ok((head.status, String::new(), Some(turn), head.retry_after))
@@ -582,27 +604,63 @@ impl OpenAiCompatibleProvider {
             .and_then(|value| value.get("x-codex-turn-state"))
             .and_then(|value| value.as_str());
         let mut token = self.resolve_bearer(false).await?;
+        let supports_refresh = self.config.credential_source.supports_refresh();
+        if !supports_refresh {
+            let fut = self.stream_turn(
+                mode,
+                body,
+                &token,
+                request.session_key.as_str(),
+                turn_state,
+                sink,
+            );
+            let streamed = if tracing::enabled!(tracing::Level::INFO) {
+                let exchange = tracing::info_span!(
+                    "provider_http_exchange",
+                    wire_request_id = %uuid::Uuid::new_v4(),
+                    auth_attempt = 1_u64
+                );
+                fut.instrument(exchange).await
+            } else {
+                fut.await
+            }
+            .map_err(|mut error| {
+                error.message = crate::common::sanitize_provider_error(error.message, &[&token]);
+                error
+            })?;
+            return Ok((streamed.0, streamed.1, streamed.2, token, streamed.3));
+        }
+        let mut body_slot = Some(body);
         let mut retried = false;
         loop {
-            let exchange = tracing::info_span!("provider_http_exchange",
-                wire_request_id = %uuid::Uuid::new_v4(), auth_attempt = if retried { 2_u64 } else { 1_u64 });
-            let streamed = self
-                .stream_turn(
-                    mode,
-                    body.clone(),
-                    &token,
-                    request.session_key.as_str(),
-                    turn_state,
-                    sink.clone(),
-                )
-                .instrument(exchange)
-                .await
-                .map_err(|mut error| {
-                    error.message =
-                        crate::common::sanitize_provider_error(error.message, &[&token]);
-                    error
-                })?;
-            if streamed.0 == 401 && !retried && self.config.credential_source.supports_refresh() {
+            let attempt_body = if retried {
+                body_slot.take().expect("retry body exists")
+            } else {
+                body_slot.as_ref().expect("initial body exists").clone()
+            };
+            let fut = self.stream_turn(
+                mode,
+                attempt_body,
+                &token,
+                request.session_key.as_str(),
+                turn_state,
+                sink.clone(),
+            );
+            let streamed = if tracing::enabled!(tracing::Level::INFO) {
+                let exchange = tracing::info_span!(
+                    "provider_http_exchange",
+                    wire_request_id = %uuid::Uuid::new_v4(),
+                    auth_attempt = if retried { 2_u64 } else { 1_u64 }
+                );
+                fut.instrument(exchange).await
+            } else {
+                fut.await
+            }
+            .map_err(|mut error| {
+                error.message = crate::common::sanitize_provider_error(error.message, &[&token]);
+                error
+            })?;
+            if streamed.0 == 401 && !retried {
                 token = self.resolve_bearer(true).await?;
                 retried = true;
                 continue;
@@ -629,19 +687,28 @@ impl ModelProvider for OpenAiCompatibleProvider {
     ) -> Result<ModelTurn, ProviderError> {
         for attempt in 0..3 {
             let attempt_sink = Arc::new(reliability::AttemptSink::new(sink.clone()));
-            let span = tracing::info_span!(
-                "provider_model_attempt",
-                run_id = request.run_id.hyphenated().as_str(),
-                provider = self.config.provider_id.as_str(),
-                model = request.model.as_str(),
-                attempt = attempt + 1
-            );
-            let outcome = tokio::time::timeout(
-                Duration::from_secs(15 * 60),
-                self.next_turn_once(&request, attempt_sink.clone())
-                    .instrument(span),
-            )
-            .await
+            let outcome = if tracing::enabled!(tracing::Level::INFO) {
+                let run_id = request.run_id.hyphenated();
+                let span = tracing::info_span!(
+                    "provider_model_attempt",
+                    run_id = run_id.as_str(),
+                    provider = self.config.provider_id.as_str(),
+                    model = request.model.as_str(),
+                    attempt = attempt + 1
+                );
+                tokio::time::timeout(
+                    Duration::from_secs(15 * 60),
+                    self.next_turn_once(&request, attempt_sink.clone())
+                        .instrument(span),
+                )
+                .await
+            } else {
+                tokio::time::timeout(
+                    Duration::from_secs(15 * 60),
+                    self.next_turn_once(&request, attempt_sink.clone()),
+                )
+                .await
+            }
             .unwrap_or_else(|_| {
                 Err(ProviderError::new(
                     aifluxon_core::ProviderErrorCode::Deadline,
@@ -664,26 +731,29 @@ impl ModelProvider for OpenAiCompatibleProvider {
                         && !request.features.web_search
                         && !request.features.image_generation
                         && reliability::retryable_error(&error);
-                    tracing::warn!(
-                        category = "agent",
-                        component = "agent.provider",
-                        event_code = "PROVIDER_MODEL_ATTEMPT_FAILED",
-                        provider = self.config.provider_id.as_str(),
-                        model = request.model.as_str(),
-                        run_id = request.run_id.hyphenated().as_str(),
-                        attempt = attempt + 1,
-                        failure_kind = diagnostics::failure_code(&error),
-                        partial_output_seen = attempt_sink.has_visible_output(),
-                        retry_delay_ms = if retry { delay.as_millis() as u64 } else { 0 },
-                        retry,
-                        outcome = if retry { "retrying" } else { "failed" },
-                        error_code = if reliability::retryable_error(&error) {
-                            "PROVIDER_RECOVERABLE"
-                        } else {
-                            "PROVIDER_RESPONSE_ERROR"
-                        },
-                        "Model attempt failed validation or transport"
-                    );
+                    if tracing::enabled!(tracing::Level::WARN) {
+                        let run_id = request.run_id.hyphenated();
+                        tracing::warn!(
+                            category = "agent",
+                            component = "agent.provider",
+                            event_code = "PROVIDER_MODEL_ATTEMPT_FAILED",
+                            provider = self.config.provider_id.as_str(),
+                            model = request.model.as_str(),
+                            run_id = run_id.as_str(),
+                            attempt = attempt + 1,
+                            failure_kind = diagnostics::failure_code(&error),
+                            partial_output_seen = attempt_sink.has_visible_output(),
+                            retry_delay_ms = if retry { delay.as_millis() as u64 } else { 0 },
+                            retry,
+                            outcome = if retry { "retrying" } else { "failed" },
+                            error_code = if reliability::retryable_error(&error) {
+                                "PROVIDER_RECOVERABLE"
+                            } else {
+                                "PROVIDER_RESPONSE_ERROR"
+                            },
+                            "Model attempt failed validation or transport"
+                        );
+                    }
                     if !retry {
                         return Err(error);
                     }
@@ -710,22 +780,25 @@ impl OpenAiCompatibleProvider {
         };
         decorate::decorate_turn_body(&mut body, &self.config, mode, &request);
         validate_deepseek_request_body_size(&self.config, &request, &body)?;
-        tracing::info!(
-            category = "agent",
-            component = "agent.provider",
-            event_code = "PROVIDER_REQUEST_PREPARED",
-            outcome = "prepared",
-            api_mode = match mode {
-                OpenAiApiMode::Responses => "responses",
-                OpenAiApiMode::ChatCompletions => "chat_completions",
-            },
-            message_count = request.messages.len(),
-            tool_definition_count = request.tools.len(),
-            serialized_bytes = body.to_string().len(),
-            hosted_web_search = request.features.web_search,
-            hosted_image_generation = request.features.image_generation,
-            "Provider generation request prepared"
-        );
+        if tracing::enabled!(tracing::Level::INFO) {
+            let serialized_bytes = json_serialized_byte_len(&body, usize::MAX).unwrap_or(0);
+            tracing::info!(
+                category = "agent",
+                component = "agent.provider",
+                event_code = "PROVIDER_REQUEST_PREPARED",
+                outcome = "prepared",
+                api_mode = match mode {
+                    OpenAiApiMode::Responses => "responses",
+                    OpenAiApiMode::ChatCompletions => "chat_completions",
+                },
+                message_count = request.messages.len(),
+                tool_definition_count = request.tools.len(),
+                serialized_bytes,
+                hosted_web_search = request.features.web_search,
+                hosted_image_generation = request.features.image_generation,
+                "Provider generation request prepared"
+            );
+        }
         let mut streamed = self
             .stream_turn_with_auth(mode, body, &request, sink.clone())
             .await?;
@@ -824,10 +897,12 @@ fn validate_deepseek_image_request(
                 "DeepSeek vision accepts images only in user messages or Responses tool outputs.",
             ));
         }
-        if !matches!(
-            image.mime_type.trim().to_ascii_lowercase().as_str(),
-            "image/jpeg" | "image/png" | "image/gif" | "image/webp"
-        ) {
+        let mime = image.mime_type.trim();
+        let mime_supported = mime.eq_ignore_ascii_case("image/jpeg")
+            || mime.eq_ignore_ascii_case("image/png")
+            || mime.eq_ignore_ascii_case("image/gif")
+            || mime.eq_ignore_ascii_case("image/webp");
+        if !mime_supported {
             return Err(ProviderError::message(format!(
                 "DeepSeek vision does not support image MIME type `{}`.",
                 image.mime_type
@@ -851,22 +926,29 @@ fn validate_deepseek_image_reference(reference: &str) -> Result<(), ProviderErro
         }
         return Ok(());
     }
-    let lower = reference.to_ascii_lowercase();
-    let supported_data_url = [
+    const SUPPORTED_DATA_URL_PREFIXES: &[&str] = &[
         "data:image/jpeg;base64,",
         "data:image/png;base64,",
         "data:image/gif;base64,",
         "data:image/webp;base64,",
-    ]
-    .iter()
-    .find(|prefix| lower.starts_with(**prefix));
+    ];
+    let supported_data_url = SUPPORTED_DATA_URL_PREFIXES.iter().find(|prefix| {
+        reference.len() >= prefix.len()
+            && reference.is_char_boundary(prefix.len())
+            && reference[..prefix.len()].eq_ignore_ascii_case(prefix)
+    });
     let Some(prefix) = supported_data_url else {
         return Err(ProviderError::message(
             "DeepSeek vision image references must be supported base64 data URLs, public HTTP(S) URLs, or Files API file ids.",
         ));
     };
     let payload = &reference[prefix.len()..];
-    let padding = payload.chars().rev().take_while(|ch| *ch == '=').count();
+    let padding = payload
+        .as_bytes()
+        .iter()
+        .rev()
+        .take_while(|&&byte| byte == b'=')
+        .count();
     let decoded_bytes = payload
         .len()
         .saturating_mul(3)
@@ -879,6 +961,115 @@ fn validate_deepseek_image_reference(reference: &str) -> Result<(), ProviderErro
         ));
     }
     Ok(())
+}
+
+struct FamilyWrappedSink {
+    sink: Arc<dyn ModelEventSink>,
+    kimi_think: Option<Arc<crate::kimi::ThinkTagSink>>,
+    qwen_summary: Option<Arc<crate::qwen::SummaryFilterSink>>,
+}
+
+struct FmtByteCounter(usize);
+
+impl std::fmt::Write for FmtByteCounter {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0 = self.0.saturating_add(s.len());
+        Ok(())
+    }
+}
+
+fn json_string_serialized_len(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    // Process 64-byte chunks without inner branches so LLVM auto-vectorizes the common escape-free case.
+    let mut has_escape = false;
+    let chunks = bytes.chunks_exact(64);
+    let remainder = chunks.remainder();
+    for chunk in chunks {
+        let mut chunk_escape = false;
+        for &byte in chunk {
+            chunk_escape |= (byte < 0x20) | (byte == b'"') | (byte == b'\\');
+        }
+        if chunk_escape {
+            has_escape = true;
+            break;
+        }
+    }
+    if !has_escape {
+        for &byte in remainder {
+            has_escape |= (byte < 0x20) | (byte == b'"') | (byte == b'\\');
+        }
+    }
+    if !has_escape {
+        return bytes.len().saturating_add(2);
+    }
+    let mut extra = 0usize;
+    for &byte in bytes {
+        if byte < 0x20 || byte == b'"' || byte == b'\\' {
+            extra += match byte {
+                b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 1,
+                _ => 5,
+            };
+        }
+    }
+    bytes.len().saturating_add(2).saturating_add(extra)
+}
+
+fn accumulate_json_byte_len(value: &Value, total: &mut usize, limit: usize) -> bool {
+    let add = |total: &mut usize, n: usize| -> bool {
+        *total = total.saturating_add(n);
+        *total <= limit
+    };
+    match value {
+        Value::Null => add(total, 4),
+        Value::Bool(true) => add(total, 4),
+        Value::Bool(false) => add(total, 5),
+        Value::Number(num) => {
+            use std::fmt::Write as _;
+            let mut counter = FmtByteCounter(0);
+            let _ = write!(&mut counter, "{num}");
+            add(total, counter.0)
+        }
+        Value::String(s) => {
+            if total.saturating_add(s.len().saturating_add(2)) > limit {
+                return false;
+            }
+            add(total, json_string_serialized_len(s))
+        }
+        Value::Array(items) => {
+            if !add(total, 2 + items.len().saturating_sub(1)) {
+                return false;
+            }
+            for item in items {
+                if !accumulate_json_byte_len(item, total, limit) {
+                    return false;
+                }
+            }
+            true
+        }
+        Value::Object(map) => {
+            if !add(total, 2 + map.len().saturating_sub(1) + map.len()) {
+                return false;
+            }
+            for (key, val) in map {
+                if !add(total, json_string_serialized_len(key)) {
+                    return false;
+                }
+                if !accumulate_json_byte_len(val, total, limit) {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
+fn json_serialized_byte_len(value: &Value, limit: usize) -> Result<usize, bool> {
+    let mut total = 0usize;
+    if accumulate_json_byte_len(value, &mut total, limit) {
+        Ok(total)
+    } else {
+        Err(true)
+    }
 }
 
 fn validate_deepseek_request_body_size(
@@ -896,14 +1087,15 @@ fn validate_deepseek_request_body_size(
     {
         return Ok(());
     }
-    let bytes = serde_json::to_vec(body)
-        .map_err(|_| ProviderError::message("DeepSeek vision request could not be serialized."))?;
-    if bytes.len() > DEEPSEEK_MAX_REQUEST_BYTES {
-        return Err(ProviderError::message(
+    match json_serialized_byte_len(body, DEEPSEEK_MAX_REQUEST_BYTES) {
+        Ok(_) => Ok(()),
+        Err(true) => Err(ProviderError::message(
             "DeepSeek vision request bodies may not exceed 48 MiB; upload large images through the Files API and pass their file ids.",
-        ));
+        )),
+        Err(false) => Err(ProviderError::message(
+            "DeepSeek vision request could not be serialized.",
+        )),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1443,5 +1635,29 @@ mod tests {
             .extra_headers
             .iter()
             .any(|(name, value)| name == "originator" && value == crate::codex::ORIGINATOR));
+    }
+
+    #[test]
+    fn json_serialized_byte_len_matches_serde_json_exact_output() {
+        let mut all_controls = String::new();
+        for b in 0u8..=0x25 {
+            all_controls.push(b as char);
+        }
+        all_controls.push_str("\\\"中文🚀line\n\r\t\x08\x0c");
+        let sample = serde_json::json!({
+            "null": null,
+            "t": true,
+            "f": false,
+            "nums": [0, -1, 42, u64::MAX, -9876543210_i64, 12.3456],
+            "plain": "data:image/png;base64,QUJDREVGRw==",
+            "escaped": all_controls,
+            "empty_arr": [],
+            "empty_obj": {},
+            "nested": { "k\"1": [1, "a\\b", { "x": null }] }
+        });
+        let exact = serde_json::to_vec(&sample).unwrap().len();
+        assert_eq!(json_serialized_byte_len(&sample, usize::MAX), Ok(exact));
+        assert_eq!(json_serialized_byte_len(&sample, exact), Ok(exact));
+        assert_eq!(json_serialized_byte_len(&sample, exact - 1), Err(true));
     }
 }

@@ -9,6 +9,7 @@ use serde_json::Value;
 use std::time::Duration;
 
 const MAX_WEB_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_WEB_ERROR_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
 pub struct DeepSeekWebClient {
@@ -63,6 +64,11 @@ impl DeepSeekWebClient {
         .map_err(ProviderError::message)?;
         let status = response.status();
         let mut response = response;
+        let max_bytes = if status.is_success() {
+            MAX_WEB_RESPONSE_BYTES
+        } else {
+            MAX_WEB_ERROR_BYTES
+        };
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|error| {
             ProviderError::message(sanitize_provider_error(
@@ -70,7 +76,15 @@ impl DeepSeekWebClient {
                 &[&self.api_key],
             ))
         })? {
-            if bytes.len().saturating_add(chunk.len()) > MAX_WEB_RESPONSE_BYTES {
+            if !status.is_success() {
+                let remaining = max_bytes.saturating_sub(bytes.len());
+                bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+                if bytes.len() >= max_bytes {
+                    break;
+                }
+                continue;
+            }
+            if bytes.len().saturating_add(chunk.len()) > max_bytes {
                 return Err(ProviderError::message(format!(
                     "{context}: response exceeds 16 MiB."
                 )));

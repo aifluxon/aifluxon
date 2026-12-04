@@ -2,6 +2,7 @@ use crate::codex::token::{credentials_from_tokens, CodexCredentials, TokenRespon
 use crate::error::{redact_known, AuthError, AuthErrorKind};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub const AUTHORIZATION_URL: &str = "https://auth.openai.com/oauth/authorize";
@@ -61,18 +62,19 @@ impl TokenTransport for ReqwestTokenTransport {
 }
 
 fn oauth_client() -> Result<reqwest::Client, AuthError> {
-    reqwest::Client::builder()
-        .use_rustls_tls()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(30))
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|error| {
-            AuthError::new(
-                AuthErrorKind::Network,
-                format!("Could not build the Codex OAuth HTTP client: {error}"),
-            )
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .use_rustls_tls()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(30))
+                .timeout(Duration::from_secs(60))
+                .build()
+                .map_err(|error| format!("Could not build the Codex OAuth HTTP client: {error}"))
         })
+        .clone()
+        .map_err(|message| AuthError::new(AuthErrorKind::Network, message))
 }
 
 fn network(error: reqwest::Error, secrets: &[&str]) -> AuthError {

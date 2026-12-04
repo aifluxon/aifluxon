@@ -18,7 +18,7 @@ use oauth::{
 };
 use pkce::{generate_pkce, generate_state};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use store::CodexCredentialStore;
@@ -52,10 +52,24 @@ pub struct CodexAuthStatus {
     pub state: CodexAuthState,
 }
 
+struct AccountRefreshSlot {
+    lock: AsyncMutex<()>,
+    generation: AtomicU64,
+}
+
+impl Default for AccountRefreshSlot {
+    fn default() -> Self {
+        Self {
+            lock: AsyncMutex::new(()),
+            generation: AtomicU64::new(0),
+        }
+    }
+}
+
 pub struct CodexAuthManager {
     store: CodexCredentialStore,
     transport: Arc<dyn TokenTransport>,
-    refresh_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    refresh_locks: Mutex<HashMap<String, Arc<AccountRefreshSlot>>>,
     login_in_progress: AtomicBool,
 }
 
@@ -76,14 +90,14 @@ impl CodexAuthManager {
         }
     }
 
-    fn account_lock(&self, account_id: &str) -> Arc<AsyncMutex<()>> {
+    fn account_lock(&self, account_id: &str) -> Arc<AccountRefreshSlot> {
         let mut locks = self
             .refresh_locks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         locks
             .entry(account_id.to_string())
-            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .or_insert_with(|| Arc::new(AccountRefreshSlot::default()))
             .clone()
     }
 
@@ -123,6 +137,7 @@ impl CodexAuthManager {
             state,
             listener: Some(listener),
             timeout: Duration::from_secs(LOGIN_TIMEOUT_SECS),
+            active: true,
         })
     }
 
@@ -157,7 +172,12 @@ impl CodexAuthManager {
             ));
         }
         self.store.delete_account_credentials(account_id)?;
-        self.store.remove_account_record(account_id)
+        let result = self.store.remove_account_record(account_id);
+        self.refresh_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(account_id);
+        result
     }
 
     pub fn resolve_account_id(&self, account_id: Option<&str>) -> Result<String, AuthError> {
@@ -197,10 +217,16 @@ impl CodexAuthManager {
         force: bool,
     ) -> Result<CodexCredentials, AuthError> {
         let account_id = self.store.resolve_account_id(account_id)?;
-        let lock = self.account_lock(&account_id);
-        let _guard = lock.lock().await;
+        let slot = self.account_lock(&account_id);
+        let observed_generation = slot.generation.load(Ordering::SeqCst);
+        let _guard = slot.lock.lock().await;
         let current = self.store.read_credentials(&account_id)?;
         if !force && !should_refresh(&current) {
+            return Ok(current);
+        }
+        // Single-flight coalescing: if another concurrent force_refresh completed
+        // while we waited for the account lock, reuse the freshly stored token.
+        if force && slot.generation.load(Ordering::SeqCst) != observed_generation {
             return Ok(current);
         }
         let refreshed = refresh_tokens(self.transport.as_ref(), &current).await?;
@@ -213,6 +239,7 @@ impl CodexAuthManager {
             ));
         }
         self.store.store_credentials(&account_id, &refreshed)?;
+        slot.generation.fetch_add(1, Ordering::SeqCst);
         Ok(refreshed)
     }
 
@@ -236,6 +263,18 @@ pub struct CodexLoginAttempt {
     state: String,
     listener: Option<tokio::net::TcpListener>,
     timeout: Duration,
+    active: bool,
+}
+
+impl Drop for CodexLoginAttempt {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            self.manager
+                .login_in_progress
+                .store(false, Ordering::SeqCst);
+        }
+    }
 }
 
 impl CodexLoginAttempt {
@@ -245,19 +284,12 @@ impl CodexLoginAttempt {
 
     pub async fn wait(mut self) -> Result<CodexAccount, AuthError> {
         let listener = self.listener.take().ok_or_else(|| {
-            self.manager
-                .login_in_progress
-                .store(false, Ordering::SeqCst);
             AuthError::new(
                 AuthErrorKind::Cancelled,
                 "Codex login attempt is no longer active.",
             )
         })?;
-        let result = self.complete(listener).await;
-        self.manager
-            .login_in_progress
-            .store(false, Ordering::SeqCst);
-        result
+        self.complete(listener).await
     }
 
     async fn complete(&self, listener: tokio::net::TcpListener) -> Result<CodexAccount, AuthError> {
@@ -298,9 +330,6 @@ impl CodexLoginAttempt {
 
     pub async fn cancel(mut self) {
         self.listener.take();
-        self.manager
-            .login_in_progress
-            .store(false, Ordering::SeqCst);
     }
 }
 
@@ -567,5 +596,85 @@ mod tests {
         }
         assert!(tokens.iter().all(|token| token == "access-2"));
         assert_eq!(refresh_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn parallel_force_refresh_coalesces_into_one_refresh_request() {
+        struct DelayedRefreshTransport {
+            body: String,
+            refresh_count: Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl TokenTransport for DelayedRefreshTransport {
+            async fn post_form(
+                &self,
+                _url: &str,
+                _form: &[(&str, &str)],
+            ) -> Result<TokenHttpResponse, AuthError> {
+                unreachable!()
+            }
+            async fn post_json(
+                &self,
+                _url: &str,
+                _body: &serde_json::Value,
+            ) -> Result<TokenHttpResponse, AuthError> {
+                self.refresh_count.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                Ok(TokenHttpResponse {
+                    status: 200,
+                    body: self.body.clone(),
+                })
+            }
+        }
+        let refresh_count = Arc::new(AtomicUsize::new(0));
+        let transport = Arc::new(DelayedRefreshTransport {
+            body: json!({
+                "access_token": "access-forced",
+                "refresh_token": "refresh-forced",
+                "id_token": jwt("acct-1", Some(token::unix_now() + 3600))
+            })
+            .to_string(),
+            refresh_count: refresh_count.clone(),
+        });
+        let manager = Arc::new(CodexAuthManager::with_transport(
+            Arc::new(MemorySecretStore::new()),
+            transport,
+        ));
+        manager
+            .store
+            .store_credentials(
+                "acct-1",
+                &CodexCredentials {
+                    access_token: SecretString::new("access-1"),
+                    refresh_token: SecretString::new("refresh-1"),
+                    id_token: SecretString::new(jwt("acct-1", Some(token::unix_now() + 3600))),
+                    last_refresh_at: token::unix_now(),
+                },
+            )
+            .unwrap();
+        let source = Arc::new(manager.credential_source(Some("acct-1")).unwrap());
+        let barrier = Arc::new(tokio::sync::Barrier::new(20));
+        let mut tasks = Vec::new();
+        for _ in 0..20 {
+            let source = source.clone();
+            let barrier = barrier.clone();
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                source.force_refresh().await.unwrap().token().to_string()
+            }));
+        }
+        for task in tasks {
+            assert_eq!(task.await.unwrap(), "access-forced");
+        }
+        assert_eq!(refresh_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn dropping_login_attempt_releases_login_lock() {
+        let manager = Arc::new(CodexAuthManager::new(Arc::new(MemorySecretStore::new())));
+        let attempt = manager.begin_login().await.unwrap();
+        drop(attempt);
+        let second = manager.begin_login().await.unwrap();
+        second.cancel().await;
     }
 }

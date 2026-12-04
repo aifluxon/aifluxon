@@ -101,7 +101,15 @@ impl CodexAuth {
     }
 
     pub async fn accounts(&self) -> Result<Vec<CodexAccount>, AifluxonAuthError> {
-        self.accounts_sync()
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || inner.accounts().map_err(AifluxonAuthError::from))
+            .await
+            .map_err(|error| {
+                AifluxonAuthError::from(AuthError::new(
+                    AuthErrorKind::CredentialStore,
+                    format!("Codex accounts task failed: {error}"),
+                ))
+            })?
     }
 
     pub fn status_sync(&self, account_id: &str) -> Result<CodexAuthStatus, AifluxonAuthError> {
@@ -109,7 +117,18 @@ impl CodexAuth {
     }
 
     pub async fn status(&self, account_id: &str) -> Result<CodexAuthStatus, AifluxonAuthError> {
-        self.status_sync(account_id)
+        let inner = Arc::clone(&self.inner);
+        let account_id = account_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            inner.status(&account_id).map_err(AifluxonAuthError::from)
+        })
+        .await
+        .map_err(|error| {
+            AifluxonAuthError::from(AuthError::new(
+                AuthErrorKind::CredentialStore,
+                format!("Codex status task failed: {error}"),
+            ))
+        })?
     }
 
     pub async fn refresh(&self, account_id: &str) -> Result<CodexAuthStatus, AifluxonAuthError> {
@@ -121,7 +140,18 @@ impl CodexAuth {
     }
 
     pub async fn logout(&self, account_id: &str) -> Result<(), AifluxonAuthError> {
-        self.logout_sync(account_id)
+        let inner = Arc::clone(&self.inner);
+        let account_id = account_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            inner.logout(&account_id).map_err(AifluxonAuthError::from)
+        })
+        .await
+        .map_err(|error| {
+            AifluxonAuthError::from(AuthError::new(
+                AuthErrorKind::CredentialStore,
+                format!("Codex logout task failed: {error}"),
+            ))
+        })?
     }
 
     pub fn resolve_account_id_sync(

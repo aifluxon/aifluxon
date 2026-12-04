@@ -265,12 +265,21 @@ impl ProviderRegistry {
         &self,
         id: &ProviderId,
     ) -> Result<Arc<dyn ModelProvider>, ProviderRegistryError> {
-        self.resolve(id)
+        let providers = self
+            .providers
+            .read()
+            .map_err(|_| ProviderRegistryError::Unavailable)?;
+        providers
+            .get(id)
+            .cloned()
             .ok_or_else(|| ProviderRegistryError::Unknown(id.clone()))
     }
 
     pub fn contains(&self, id: &ProviderId) -> bool {
-        self.resolve(id).is_some()
+        self.providers
+            .read()
+            .map(|providers| providers.contains_key(id))
+            .unwrap_or(false)
     }
 
     pub fn is_empty(&self) -> bool {

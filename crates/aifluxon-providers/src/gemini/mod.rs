@@ -106,49 +106,115 @@ pub(crate) fn merge_extra_content(into: &mut serde_json::Value, from: &serde_jso
 pub(crate) struct ThoughtStream {
     pending: String,
     thought: bool,
+    pending_marked_thought: bool,
+}
+
+fn find_ascii_ignore_case(haystack: &str, needle_lower: &[u8]) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n_len = needle_lower.len();
+    if n_len == 0 || h.len() < n_len {
+        return None;
+    }
+    let first_lower = needle_lower[0];
+    let first_upper = first_lower.to_ascii_uppercase();
+    let limit = h.len() - n_len;
+    let mut i = 0;
+    while i <= limit {
+        let b = h[i];
+        if (b == first_lower || b == first_upper)
+            && h[i..i + n_len].eq_ignore_ascii_case(needle_lower)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn suffix_tag_prefix_len(text: &str, tag: &[u8]) -> usize {
+    let bytes = text.as_bytes();
+    let max_check = (tag.len() - 1).min(bytes.len());
+    for len in (1..=max_check).rev() {
+        let suffix = &bytes[bytes.len() - len..];
+        if suffix[0] == b'<' && tag[..len].eq_ignore_ascii_case(suffix) {
+            return len;
+        }
+    }
+    0
 }
 
 impl ThoughtStream {
     pub(crate) fn push(&mut self, text: &str, marked_thought: Option<bool>) -> (String, String) {
-        self.pending.push_str(text);
         let mut visible = String::new();
         let mut reasoning = String::new();
+        // If we buffered a partial '<' from a marked thought chunk and the next chunk
+        // explicitly switches to non-thought without completing a <thought> tag, flush
+        // the pending fragment to reasoning instead of bleeding it into visible text.
+        if !self.pending.is_empty()
+            && !self.thought
+            && self.pending_marked_thought
+            && marked_thought == Some(false)
+        {
+            let mut combined = String::with_capacity(self.pending.len() + text.len().min(10));
+            combined.push_str(&self.pending);
+            let probe_end = text
+                .char_indices()
+                .map(|(i, _)| i)
+                .find(|&i| i >= 10)
+                .unwrap_or(text.len());
+            combined.push_str(&text[..probe_end]);
+            if find_ascii_ignore_case(&combined, b"<thought>").is_none() {
+                reasoning.push_str(&std::mem::take(&mut self.pending));
+                self.pending_marked_thought = false;
+            }
+        }
+        if self.pending.is_empty() && !text.as_bytes().contains(&b'<') {
+            if self.thought || marked_thought == Some(true) {
+                reasoning.push_str(text);
+            } else {
+                visible.push_str(text);
+            }
+            return (visible, reasoning);
+        }
+        self.pending.push_str(text);
         let mut marked_thought = marked_thought;
         loop {
-            let lower = self.pending.to_ascii_lowercase();
-            let tag = if self.thought {
-                "</thought>"
+            let tag: &[u8] = if self.thought {
+                b"</thought>"
             } else {
-                "<thought>"
+                b"<thought>"
             };
-            if let Some(index) = lower.find(tag) {
-                let prefix: String = self.pending.drain(..index).collect();
-                if self.thought {
-                    reasoning.push_str(&prefix);
-                } else {
-                    visible.push_str(&prefix);
+            if let Some(index) = find_ascii_ignore_case(&self.pending, tag) {
+                if index > 0 {
+                    let prefix = &self.pending[..index];
+                    if self.thought {
+                        reasoning.push_str(prefix);
+                    } else {
+                        visible.push_str(prefix);
+                    }
                 }
-                self.pending.drain(..tag.len());
+                self.pending.drain(..index + tag.len());
                 self.thought = !self.thought;
+                self.pending_marked_thought = false;
                 marked_thought = None;
                 continue;
             }
             // Retain incomplete delimiters across content/SSE chunks, including UTF-8.
-            let keep = lower
-                .char_indices()
-                .filter_map(|(index, _)| {
-                    let suffix = &lower[index..];
-                    (!suffix.is_empty() && tag.starts_with(suffix)).then_some(suffix.len())
-                })
-                .max()
-                .unwrap_or(0);
+            let keep = suffix_tag_prefix_len(&self.pending, tag);
             let end = self.pending.len() - keep;
-            let prefix: String = self.pending.drain(..end).collect();
-            if self.thought || marked_thought == Some(true) {
-                reasoning.push_str(&prefix);
-            } else {
-                visible.push_str(&prefix);
+            if end > 0 {
+                if self.thought || marked_thought == Some(true) {
+                    reasoning.push_str(&self.pending[..end]);
+                } else {
+                    visible.push_str(&self.pending[..end]);
+                }
+                if end == self.pending.len() {
+                    self.pending.clear();
+                } else {
+                    self.pending.drain(..end);
+                }
             }
+            self.pending_marked_thought = !self.pending.is_empty() && marked_thought == Some(true);
             break;
         }
         (visible, reasoning)
@@ -156,7 +222,9 @@ impl ThoughtStream {
 
     pub(crate) fn finish(&mut self) -> (String, String) {
         let tail = std::mem::take(&mut self.pending);
-        if self.thought {
+        let was_marked = self.pending_marked_thought;
+        self.pending_marked_thought = false;
+        if self.thought || was_marked {
             (String::new(), tail)
         } else {
             (tail, String::new())

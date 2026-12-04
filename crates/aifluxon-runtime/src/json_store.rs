@@ -6,12 +6,21 @@ use aifluxon_core::{ProviderId, SessionId};
 use atomicwrites::{AllowOverwrite, AtomicFile};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 const SCHEMA_VERSION: u32 = 1;
+static QUARANTINE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+enum ReadOutcome<T> {
+    Missing,
+    Valid(T),
+    Corrupt(PathBuf),
+}
 
 #[derive(Clone)]
 pub struct JsonFileSessionStore {
@@ -71,36 +80,87 @@ impl JsonFileSessionStore {
         fs::create_dir_all(self.records_dir()).map_err(io_error)
     }
 
-    fn acquire_store_lock(&self) -> Result<std::fs::File, StoreError> {
+    fn open_lock_file(&self) -> Result<std::fs::File, StoreError> {
         self.ensure_layout()?;
-        let file = OpenOptions::new()
+        OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(self.lock_path())
-            .map_err(io_error)?;
+            .map_err(io_error)
+    }
+
+    fn acquire_store_lock(&self) -> Result<std::fs::File, StoreError> {
+        let file = self.open_lock_file()?;
         file.lock_exclusive().map_err(io_error)?;
         Ok(file)
     }
 
-    fn load_record_sync(&self, id: &SessionId) -> Result<Option<SessionRecord>, StoreError> {
-        self.ensure_layout()?;
+    fn acquire_shared_lock(&self) -> Result<std::fs::File, StoreError> {
+        let file = self.open_lock_file()?;
+        file.lock_shared().map_err(io_error)?;
+        Ok(file)
+    }
+
+    fn read_record_sync(&self, id: &SessionId) -> Result<ReadOutcome<SessionRecord>, StoreError> {
         let path = self.record_path(id);
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ReadOutcome::Missing)
+            }
             Err(error) => return Err(io_error(error)),
         };
-        let envelope = serde_json::from_slice::<SessionEnvelope>(&bytes)
-            .map_err(|_| quarantine_corrupt(&path))?;
+        let Ok(envelope) = serde_json::from_slice::<SessionEnvelope>(&bytes) else {
+            return Ok(ReadOutcome::Corrupt(path));
+        };
         if envelope.schema_version != SCHEMA_VERSION || envelope.record.id != *id {
-            return Err(quarantine_corrupt(&path));
+            return Ok(ReadOutcome::Corrupt(path));
         }
-        Ok(Some(envelope.record))
+        Ok(ReadOutcome::Valid(envelope.record))
     }
 
-    fn list_sync(&self) -> Result<Vec<SessionSummary>, StoreError> {
+    fn load_record_exclusive_sync(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<SessionRecord>, StoreError> {
+        match self.read_record_sync(id)? {
+            ReadOutcome::Missing => Ok(None),
+            ReadOutcome::Valid(record) => Ok(Some(record)),
+            ReadOutcome::Corrupt(path) => Err(quarantine_corrupt(&path)),
+        }
+    }
+
+    fn read_index_sync(&self) -> Option<SessionIndex> {
+        let bytes = fs::read(self.index_path()).ok()?;
+        let index = serde_json::from_slice::<SessionIndex>(&bytes).ok()?;
+        (index.schema_version == SCHEMA_VERSION).then_some(index)
+    }
+
+    fn scan_record_ids_sync(&self) -> Result<Result<HashSet<SessionId>, PathBuf>, StoreError> {
+        let mut ids = HashSet::new();
+        for entry in fs::read_dir(self.records_dir()).map_err(io_error)? {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => continue,
+            };
+            let path = entry.path();
+            if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            let Ok(uuid) = uuid::Uuid::parse_str(stem) else {
+                return Ok(Err(path));
+            };
+            ids.insert(SessionId(uuid));
+        }
+        Ok(Ok(ids))
+    }
+
+    fn list_from_records_exclusive_sync(&self) -> Result<Vec<SessionSummary>, StoreError> {
         self.ensure_layout()?;
         let mut summaries = Vec::new();
         let mut entries = fs::read_dir(self.records_dir())
@@ -120,22 +180,56 @@ impl JsonFileSessionStore {
                 return Err(quarantine_corrupt(&path));
             };
             let id = SessionId(uuid);
-            if let Some(record) = self.load_record_sync(&id)? {
+            if let Some(record) = self.load_record_exclusive_sync(&id)? {
                 summaries.push(SessionSummary::from(&record));
             }
         }
-        summaries
-            .sort_by_key(|record| (std::cmp::Reverse(record.updated_at), record.id.hyphenated()));
+        sort_summaries(&mut summaries);
         Ok(summaries)
     }
 
-    fn write_index_sync(&self) -> Result<(), StoreError> {
-        let index = SessionIndex {
-            schema_version: SCHEMA_VERSION,
-            sessions: self.list_sync()?,
-        };
-        atomic_write_json(&self.index_path(), &index)
+    fn rebuild_and_write_index_sync(&self) -> Result<Vec<SessionSummary>, StoreError> {
+        let summaries = self.list_from_records_exclusive_sync()?;
+        atomic_write_json_compact(
+            &self.index_path(),
+            &SessionIndex {
+                schema_version: SCHEMA_VERSION,
+                sessions: summaries.clone(),
+            },
+        )?;
+        Ok(summaries)
     }
+
+    fn upsert_index_sync(&self, summary: SessionSummary) -> Result<(), StoreError> {
+        let Some(mut index) = self.read_index_sync() else {
+            self.rebuild_and_write_index_sync()?;
+            return Ok(());
+        };
+        if let Some(existing) = index.sessions.iter_mut().find(|item| item.id == summary.id) {
+            *existing = summary;
+        } else {
+            index.sessions.push(summary);
+        }
+        sort_summaries(&mut index.sessions);
+        atomic_write_json_compact(&self.index_path(), &index)
+    }
+
+    fn remove_from_index_sync(&self, id: &SessionId) -> Result<(), StoreError> {
+        let Some(mut index) = self.read_index_sync() else {
+            self.rebuild_and_write_index_sync()?;
+            return Ok(());
+        };
+        let before = index.sessions.len();
+        index.sessions.retain(|item| item.id != *id);
+        if index.sessions.len() != before {
+            atomic_write_json_compact(&self.index_path(), &index)?;
+        }
+        Ok(())
+    }
+}
+
+fn sort_summaries(summaries: &mut [SessionSummary]) {
+    summaries.sort_by_key(|record| (std::cmp::Reverse(record.updated_at), record.id));
 }
 
 #[async_trait::async_trait]
@@ -144,8 +238,16 @@ impl SessionStore for JsonFileSessionStore {
         let store = self.clone();
         let id = *id;
         tokio::task::spawn_blocking(move || {
-            let _store_lock = store.acquire_store_lock()?;
-            store.load_record_sync(&id)
+            let shared_lock = store.acquire_shared_lock()?;
+            match store.read_record_sync(&id)? {
+                ReadOutcome::Missing => Ok(None),
+                ReadOutcome::Valid(record) => Ok(Some(record)),
+                ReadOutcome::Corrupt(_) => {
+                    drop(shared_lock);
+                    let _exclusive_lock = store.acquire_store_lock()?;
+                    store.load_record_exclusive_sync(&id)
+                }
+            }
         })
         .await
         .map_err(task_error)?
@@ -155,16 +257,16 @@ impl SessionStore for JsonFileSessionStore {
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
             let _store_lock = store.acquire_store_lock()?;
-            store.ensure_layout()?;
-            match store.load_record_sync(&record.id)? {
+            match store.load_record_exclusive_sync(&record.id)? {
                 Some(existing) if existing.revision != record.revision => {
                     return Err(StoreError::Conflict)
                 }
                 None if record.revision != 0 => return Err(StoreError::Conflict),
                 _ => {}
             }
-            record.revision = record.revision.saturating_add(1);
+            record.revision = record.revision.checked_add(1).ok_or(StoreError::Conflict)?;
             record.updated_at = now_millis();
+            let summary = SessionSummary::from(&record);
             atomic_write_json(
                 &store.record_path(&record.id),
                 &SessionEnvelope {
@@ -172,7 +274,7 @@ impl SessionStore for JsonFileSessionStore {
                     record: record.clone(),
                 },
             )?;
-            store.write_index_sync()?;
+            store.upsert_index_sync(summary)?;
             Ok(record)
         })
         .await
@@ -184,14 +286,13 @@ impl SessionStore for JsonFileSessionStore {
         let id = *id;
         tokio::task::spawn_blocking(move || {
             let _store_lock = store.acquire_store_lock()?;
-            store.ensure_layout()?;
             let path = store.record_path(&id);
             match fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(io_error(error)),
             }
-            store.write_index_sync()
+            store.remove_from_index_sync(&id)
         })
         .await
         .map_err(task_error)?
@@ -200,16 +301,24 @@ impl SessionStore for JsonFileSessionStore {
     async fn list(&self) -> Result<Vec<SessionSummary>, StoreError> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
+            let shared_lock = store.acquire_shared_lock()?;
+            if let Ok(mut dir_ids) = store.scan_record_ids_sync()? {
+                if dir_ids.is_empty() {
+                    return Ok(Vec::new());
+                }
+                if let Some(mut index) = store.read_index_sync() {
+                    if index.sessions.len() == dir_ids.len()
+                        && index.sessions.iter().all(|item| dir_ids.remove(&item.id))
+                        && dir_ids.is_empty()
+                    {
+                        sort_summaries(&mut index.sessions);
+                        return Ok(index.sessions);
+                    }
+                }
+            }
+            drop(shared_lock);
             let _store_lock = store.acquire_store_lock()?;
-            let summaries = store.list_sync()?;
-            atomic_write_json(
-                &store.index_path(),
-                &SessionIndex {
-                    schema_version: SCHEMA_VERSION,
-                    sessions: summaries.clone(),
-                },
-            )?;
-            Ok(summaries)
+            store.rebuild_and_write_index_sync()
         })
         .await
         .map_err(task_error)?
@@ -250,37 +359,61 @@ impl JsonFileProviderStateStore {
         ))
     }
 
-    fn acquire_store_lock(&self) -> Result<std::fs::File, StoreError> {
+    fn open_lock_file(&self) -> Result<std::fs::File, StoreError> {
         fs::create_dir_all(self.state_dir()).map_err(io_error)?;
-        let file = OpenOptions::new()
+        OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(self.lock_path())
-            .map_err(io_error)?;
+            .map_err(io_error)
+    }
+
+    fn acquire_store_lock(&self) -> Result<std::fs::File, StoreError> {
+        let file = self.open_lock_file()?;
         file.lock_exclusive().map_err(io_error)?;
         Ok(file)
     }
 
-    fn load_sync(
+    fn acquire_shared_lock(&self) -> Result<std::fs::File, StoreError> {
+        let file = self.open_lock_file()?;
+        file.lock_shared().map_err(io_error)?;
+        Ok(file)
+    }
+
+    fn read_sync(
+        &self,
+        session_id: &SessionId,
+        provider_id: &ProviderId,
+    ) -> Result<ReadOutcome<ProviderStateRecord>, StoreError> {
+        let path = self.record_path(session_id, provider_id);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ReadOutcome::Missing)
+            }
+            Err(error) => return Err(io_error(error)),
+        };
+        let Ok(record) = serde_json::from_slice::<ProviderStateRecord>(&bytes) else {
+            return Ok(ReadOutcome::Corrupt(path));
+        };
+        if record.session_id != *session_id || record.provider_id != *provider_id {
+            return Ok(ReadOutcome::Corrupt(path));
+        }
+        Ok(ReadOutcome::Valid(record))
+    }
+
+    fn load_exclusive_sync(
         &self,
         session_id: &SessionId,
         provider_id: &ProviderId,
     ) -> Result<Option<ProviderStateRecord>, StoreError> {
-        fs::create_dir_all(self.state_dir()).map_err(io_error)?;
-        let path = self.record_path(session_id, provider_id);
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(io_error(error)),
-        };
-        let record = serde_json::from_slice::<ProviderStateRecord>(&bytes)
-            .map_err(|_| quarantine_corrupt(&path))?;
-        if record.session_id != *session_id || record.provider_id != *provider_id {
-            return Err(quarantine_corrupt(&path));
+        match self.read_sync(session_id, provider_id)? {
+            ReadOutcome::Missing => Ok(None),
+            ReadOutcome::Valid(record) => Ok(Some(record)),
+            ReadOutcome::Corrupt(path) => Err(quarantine_corrupt(&path)),
         }
-        Ok(Some(record))
     }
 }
 
@@ -295,8 +428,16 @@ impl ProviderStateStore for JsonFileProviderStateStore {
         let session_id = *session_id;
         let provider_id = provider_id.clone();
         tokio::task::spawn_blocking(move || {
-            let _lock = store.acquire_store_lock()?;
-            store.load_sync(&session_id, &provider_id)
+            let shared_lock = store.acquire_shared_lock()?;
+            match store.read_sync(&session_id, &provider_id)? {
+                ReadOutcome::Missing => Ok(None),
+                ReadOutcome::Valid(record) => Ok(Some(record)),
+                ReadOutcome::Corrupt(_) => {
+                    drop(shared_lock);
+                    let _exclusive_lock = store.acquire_store_lock()?;
+                    store.load_exclusive_sync(&session_id, &provider_id)
+                }
+            }
         })
         .await
         .map_err(task_error)?
@@ -337,35 +478,50 @@ impl ProviderStateStore for JsonFileProviderStateStore {
     }
 }
 
-fn sanitize_provider_stem(provider_id: &ProviderId) -> String {
-    let stem = provider_id
-        .as_str()
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect::<String>();
-    if stem.is_empty() {
-        "provider".to_string()
-    } else {
-        stem
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325_u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
     }
+    hash
 }
 
-fn atomic_write_json(path: &Path, value: &impl Serialize) -> Result<(), StoreError> {
+fn sanitize_provider_stem(provider_id: &ProviderId) -> String {
+    let raw = provider_id.as_str();
+    let is_plain_safe = !raw.is_empty()
+        && !raw.contains("--h")
+        && raw.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        });
+    if is_plain_safe {
+        return raw.to_string();
+    }
+    let mut stem = String::with_capacity(raw.len().min(64) + 20);
+    for ch in raw.chars().take(64) {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '-' | '_') {
+            stem.push(ch);
+        } else if ch.is_ascii_uppercase() {
+            stem.push(ch.to_ascii_lowercase());
+        } else {
+            stem.push('_');
+        }
+    }
+    if stem.is_empty() {
+        stem.push_str("provider");
+    }
+    let hash = fnv1a64(raw.as_bytes());
+    format!("{stem}--h{hash:016x}")
+}
+
+fn atomic_write_bytes(path: &Path, payload: &[u8]) -> Result<(), StoreError> {
     let parent = path
         .parent()
         .ok_or_else(|| StoreError::Unavailable("state path has no parent".to_string()))?;
     fs::create_dir_all(parent).map_err(io_error)?;
-    let payload = serde_json::to_vec_pretty(value)
-        .map_err(|error| StoreError::Unavailable(error.to_string()))?;
     AtomicFile::new(path, AllowOverwrite)
         .write(|file| {
-            file.write_all(&payload)?;
+            file.write_all(payload)?;
             file.write_all(b"\n")?;
             file.flush()?;
             file.sync_all()
@@ -373,12 +529,25 @@ fn atomic_write_json(path: &Path, value: &impl Serialize) -> Result<(), StoreErr
         .map_err(|error| StoreError::Unavailable(error.to_string()))
 }
 
+fn atomic_write_json(path: &Path, value: &impl Serialize) -> Result<(), StoreError> {
+    let payload = serde_json::to_vec_pretty(value)
+        .map_err(|error| StoreError::Unavailable(error.to_string()))?;
+    atomic_write_bytes(path, &payload)
+}
+
+fn atomic_write_json_compact(path: &Path, value: &impl Serialize) -> Result<(), StoreError> {
+    let payload =
+        serde_json::to_vec(value).map_err(|error| StoreError::Unavailable(error.to_string()))?;
+    atomic_write_bytes(path, &payload)
+}
+
 fn quarantine_corrupt(path: &Path) -> StoreError {
     let name = path
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or("record");
-    let quarantine = path.with_file_name(format!("{name}.corrupt-{}", now_millis()));
+    let seq = QUARANTINE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let quarantine = path.with_file_name(format!("{name}.corrupt-{}-{seq}", now_millis()));
     match fs::rename(path, &quarantine) {
         Ok(()) => StoreError::CorruptQuarantined(quarantine.display().to_string()),
         Err(error) => {
@@ -547,5 +716,55 @@ mod tests {
                 "session JSON must not contain `{forbidden}`"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn provider_state_ids_with_special_chars_or_case_never_collide() {
+        let root = temp_root("provider-collision");
+        let store = JsonFileProviderStateStore::new(&root).unwrap();
+        let session = SessionId::new();
+        let providers = ["openai/v1", "openai:v1", "openai_v1", "OpenAI", "openai"];
+        for (idx, provider) in providers.iter().enumerate() {
+            store
+                .save(ProviderStateRecord {
+                    session_id: session,
+                    provider_id: ProviderId::new(*provider),
+                    state: serde_json::json!({ "idx": idx }),
+                })
+                .await
+                .unwrap();
+        }
+        for (idx, provider) in providers.iter().enumerate() {
+            let loaded = store
+                .load(&session, &ProviderId::new(*provider))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(loaded.state, serde_json::json!({ "idx": idx }));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_index_stays_consistent_across_save_delete_and_rebuild() {
+        let root = temp_root("index-sync");
+        let store = JsonFileSessionStore::new(&root).unwrap();
+        let first = store
+            .save(SessionRecord::new(SessionId::new()))
+            .await
+            .unwrap();
+        let second = store
+            .save(SessionRecord::new(SessionId::new()))
+            .await
+            .unwrap();
+        assert_eq!(store.list().await.unwrap().len(), 2);
+        // Deleting index.json forces automatic rebuild on list().
+        fs::remove_file(store.index_path()).unwrap();
+        assert_eq!(store.list().await.unwrap().len(), 2);
+        store.delete(&first.id).await.unwrap();
+        let remaining = store.list().await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, second.id);
+        fs::remove_dir_all(root).unwrap();
     }
 }

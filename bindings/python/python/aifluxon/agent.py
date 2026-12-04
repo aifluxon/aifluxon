@@ -16,7 +16,7 @@ from .errors import (
     InvalidConfigurationError,
     call_native,
 )
-from .events import Completed, Event, Failed, event_from_payload, is_terminal
+from .events import Completed, Event, Failed, TextDelta, event_from_payload, is_terminal
 from .input import ImageInput, PromptInput, normalize_prompt_input
 from .messages import Message, normalize_messages
 from .options import RunLimits, RunOptions
@@ -34,6 +34,13 @@ from .thinking import (
     thinking_settings,
 )
 from .tools import AllowAllPolicy, ToolResult, descriptor_from_callable
+
+_DEFAULT_NATIVE_NEXT_EVENT = getattr(_native.NativeAgent, "next_event", None)
+
+
+def _consume_unretrieved_exception(future: asyncio.Future[Any]) -> None:
+    if not future.cancelled():
+        future.exception()
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,18 +248,22 @@ class Agent:
             payload_messages.insert(0, Message("system", prompt_system).to_dict())
         features = selected.to_payload()["features"]
         features.update(settings.to_payload())
-        run_id = await asyncio.to_thread(
-            call_native,
-            self._native.start_request,
-            json.dumps(
-                {
-                    "messages": payload_messages,
-                    "session_id": session_id,
-                    "features": features,
-                    "options": selected.to_payload(),
-                }
-            ),
+        request_payload = json.dumps(
+            {
+                "messages": payload_messages,
+                "session_id": session_id,
+                "features": features,
+                "options": selected.to_payload(),
+            }
         )
+        if isinstance(self._store, InMemorySessionStore):
+            run_id = call_native(self._native.start_request, request_payload)
+        else:
+            run_id = await asyncio.to_thread(
+                call_native,
+                self._native.start_request,
+                request_payload,
+            )
         return Run(self, run_id, session_id)
 
     async def run(
@@ -409,14 +420,36 @@ class Run:
         self._agent = agent
         self.id = run_id
         self.session_id = session_id
+        loop = asyncio.get_running_loop()
+        self._loop = loop
         # Result completion must never depend on whether the caller consumes events.
         self._queue: asyncio.Queue[Event | None] = asyncio.Queue()
         self._events_active = False
         self._events_finished = False
-        self._result: asyncio.Future[RunResult] = (
-            asyncio.get_running_loop().create_future()
-        )
-        self._pump = asyncio.get_running_loop().create_task(self._pump_events())
+        self._result: asyncio.Future[RunResult] = loop.create_future()
+        self._result.add_done_callback(_consume_unretrieved_exception)
+        self._output: list[Any] = []
+        self._usage: Any = None
+        self._text = ""
+        self._state = "running"
+        self._failure: str | None = None
+        self._failure_event: Failed | None = None
+        self._closed = False
+        self._pump: asyncio.Task[None] | None = None
+        # Prefer the Tokio-native batched push pump (zero ThreadPoolExecutor threads per run,
+        # zero per-event JSON round-trips). Fall back to legacy next_event polling only when
+        # NativeAgent.next_event has been monkeypatched (e.g. unit tests) or unavailable.
+        if (
+            type(self._agent._native).next_event is _DEFAULT_NATIVE_NEXT_EVENT
+            and hasattr(self._agent._native, "start_event_pump")
+        ):
+            call_native(
+                self._agent._native.start_event_pump,
+                self.id,
+                self._schedule_batch,
+            )
+        else:
+            self._pump = loop.create_task(self._pump_events())
 
     async def events(self) -> AsyncIterator[Event]:
         if self._events_active:
@@ -467,71 +500,89 @@ class Run:
             call_native, self._agent._native.commit_operation, self.id, operation_id
         )
 
-    async def _pump_events(self) -> None:
-        output: list[Any] = []
-        usage = None
-        text = ""
-        state = "running"
-        failure: str | None = None
-        failure_event: Failed | None = None
+    def _schedule_batch(self, batch: list[dict[str, Any]] | None) -> bool:
+        if self._closed or self._loop.is_closed():
+            return False
         try:
-            while True:
-                raw = await asyncio.to_thread(
-                    call_native, self._agent._native.next_event, self.id
-                )
-                if raw is None:
-                    break
-                event = event_from_payload(json.loads(raw))
+            self._loop.call_soon_threadsafe(self._ingest_batch, batch)
+            return True
+        except RuntimeError:
+            return False
+
+    def _ingest_batch(self, batch: list[dict[str, Any]] | None) -> None:
+        if self._closed:
+            return
+        if batch is None:
+            self._finalize()
+            return
+        try:
+            put_nowait = self._queue.put_nowait
+            text_delta_cls = TextDelta
+            for payload in batch:
+                if (
+                    payload.get("type") == "text_delta"
+                    and type(seq := payload.get("sequence")) is int
+                    and type(rid := payload.get("run_id")) is str
+                    and type(delta := payload.get("delta")) is str
+                ):
+                    put_nowait(text_delta_cls(seq, rid, delta))
+                    continue
+                event = event_from_payload(payload)
                 if event.type == "run_started":
                     self.session_id = event.session_id
                 elif isinstance(event, Completed):
-                    output = event.output
-                    text = _assistant_text(output)
-                    state = "completed"
+                    self._output = event.output
+                    self._text = _assistant_text(event.output)
+                    self._state = "completed"
                 elif isinstance(event, Failed):
-                    failure = event.message
-                    failure_event = event
-                    state = "failed"
+                    self._failure = event.message
+                    self._failure_event = event
+                    self._state = "failed"
                 elif event.type == "cancelled":
-                    state = "cancelled"
+                    self._state = "cancelled"
                 elif event.type == "usage_updated":
-                    usage = event.usage  # type: ignore[attr-defined]
-                await self._queue.put(event)
+                    self._usage = event.usage  # type: ignore[attr-defined]
+                put_nowait(event)
                 if is_terminal(event):
-                    break
+                    self._finalize()
+                    return
         except Exception as error:
+            self._closed = True
             if not self._result.done():
                 self._result.set_exception(error)
-            await self._queue.put(None)
+            self._queue.put_nowait(None)
+
+    def _finalize(self) -> None:
+        if self._closed:
             return
-        finally:
-            call_native(self._agent._native.release_run, self.id)
-        await self._queue.put(None)
+        self._closed = True
+        self._queue.put_nowait(None)
         if self._result.done():
             return
-        if state == "cancelled":
+        if self._state == "cancelled":
             self._result.set_exception(
                 CancelledError("The run was cancelled.", kind="Cancelled")
             )
-        elif state == "failed":
+        elif self._state == "failed":
             error = FailedError(
-                failure or "The run failed.",
-                kind=(failure_event.error_kind if failure_event else None) or "Failed",
+                self._failure or "The run failed.",
+                kind=(self._failure_event.error_kind if self._failure_event else None)
+                or "Failed",
             )
-            if failure_event is not None:
-                error.error_code = failure_event.error_code
-                error.http_status = failure_event.http_status
-                error.retry_after_ms = failure_event.retry_after_ms
+            if self._failure_event is not None:
+                error.error_code = self._failure_event.error_code
+                error.http_status = self._failure_event.http_status
+                error.retry_after_ms = self._failure_event.retry_after_ms
             self._result.set_exception(error)
-        elif state == "completed":
+        elif self._state == "completed":
             self._result.set_result(
                 RunResult(
                     run_id=self.id,
                     session_id=self.session_id,
-                    state=state,
-                    text=text,
-                    output=output,
-                    usage=usage,
+                    state=self._state,
+                    text=self._text,
+                    output=self._output,
+                    usage=self._usage,
                 )
             )
         else:
@@ -541,6 +592,27 @@ class Run:
                     kind="Internal",
                 )
             )
+
+    async def _pump_events(self) -> None:
+        try:
+            while True:
+                raw = await asyncio.to_thread(
+                    call_native, self._agent._native.next_event, self.id
+                )
+                if raw is None:
+                    break
+                self._ingest_batch([json.loads(raw)])
+                if self._closed:
+                    return
+        except Exception as error:
+            self._closed = True
+            if not self._result.done():
+                self._result.set_exception(error)
+            self._queue.put_nowait(None)
+            return
+        finally:
+            call_native(self._agent._native.release_run, self.id)
+        self._finalize()
 
 
 def _assistant_text(output: list[Any]) -> str:

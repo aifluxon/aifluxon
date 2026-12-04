@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 use serde_json::Value;
+use std::io::{self, Write};
 
 pub const OPAQUE_CONTINUATION_FIELDS: &[&str] = &[
     "reasoning_content",
@@ -43,22 +44,61 @@ pub fn split_context_layers(messages: &[Value]) -> ContextLayers {
     layers
 }
 
+fn stable_prefix_len(messages: &[Value]) -> usize {
+    messages
+        .iter()
+        .take_while(|message| message.get("role").and_then(Value::as_str) == Some("system"))
+        .count()
+}
+
+struct Fnv1a64Writer(u64);
+
+impl Fnv1a64Writer {
+    fn new() -> Self {
+        Self(0xcbf29ce484222325_u64)
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        let mut hash = self.0;
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        self.0 = hash;
+    }
+
+    fn finish(self) -> String {
+        format!("fnv1a64:{:016x}", self.0)
+    }
+}
+
+impl Write for Fnv1a64Writer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 pub fn stable_prefix_hash(messages: &[Value]) -> String {
-    let prefix = split_context_layers(messages).stable_prefix;
-    let text = serde_json::to_string(&serde_json::json!({ "messages": prefix }))
-        .unwrap_or_else(|_| prefix.len().to_string());
-    aifluxon_core::content_hash(&text)
+    let prefix = &messages[..stable_prefix_len(messages)];
+    let mut hasher = Fnv1a64Writer::new();
+    hasher.update(b"{\"messages\":");
+    if serde_json::to_writer(&mut hasher, prefix).is_err() {
+        return aifluxon_core::content_hash(&prefix.len().to_string());
+    }
+    hasher.update(b"}");
+    hasher.finish()
 }
 
 pub fn context_contains_runtime_metadata(messages: &[Value]) -> bool {
     messages.iter().any(message_contains_runtime_metadata)
 }
 
-fn message_contains_runtime_metadata(message: &Value) -> bool {
-    let content = message
-        .get("content")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+fn str_contains_runtime_metadata(content: &str) -> bool {
     [
         "runId",
         "turnId",
@@ -70,12 +110,29 @@ fn message_contains_runtime_metadata(message: &Value) -> bool {
     .any(|needle| content.contains(needle))
 }
 
+fn value_contains_runtime_metadata(value: &Value) -> bool {
+    match value {
+        Value::String(text) => str_contains_runtime_metadata(text),
+        Value::Array(items) => items.iter().any(value_contains_runtime_metadata),
+        Value::Object(map) => map.values().any(value_contains_runtime_metadata),
+        _ => false,
+    }
+}
+
+fn message_contains_runtime_metadata(message: &Value) -> bool {
+    message
+        .get("content")
+        .is_some_and(value_contains_runtime_metadata)
+}
+
 pub fn prune_preserving_tool_pairs(messages: &[Value], max_messages: usize) -> Vec<Value> {
+    if max_messages == 0 {
+        return Vec::new();
+    }
     if messages.len() <= max_messages {
         return messages.to_vec();
     }
-    let layers = split_context_layers(messages);
-    let prefix_len = layers.stable_prefix.len();
+    let prefix_len = stable_prefix_len(messages);
     let rest = &messages[prefix_len..];
     if rest.len() <= max_messages.saturating_sub(prefix_len) {
         return messages.to_vec();
@@ -94,8 +151,10 @@ pub fn prune_preserving_tool_pairs(messages: &[Value], max_messages: usize) -> V
             start += 1;
         }
     }
-    let mut kept = layers.stable_prefix;
-    kept.extend(rest[start..].iter().cloned());
+    let retained_rest = &rest[start..];
+    let mut kept = Vec::with_capacity(prefix_len + retained_rest.len());
+    kept.extend(messages[..prefix_len].iter().cloned());
+    kept.extend(retained_rest.iter().cloned());
     kept
 }
 
@@ -189,5 +248,20 @@ mod tests {
             );
         }
         assert_eq!(into["content"], "visible");
+    }
+
+    #[test]
+    fn streaming_prefix_hash_matches_reference_and_handles_array_metadata_and_zero_max() {
+        let messages = vec![
+            json!({ "role": "system", "content": "stable policy" }),
+            json!({ "role": "system", "content": "second policy" }),
+            json!({ "role": "user", "content": [{ "type": "text", "text": "runId=leak" }] }),
+        ];
+        let reference = aifluxon_core::content_hash(
+            &serde_json::to_string(&json!({ "messages": &messages[..2] })).unwrap(),
+        );
+        assert_eq!(stable_prefix_hash(&messages), reference);
+        assert!(context_contains_runtime_metadata(&messages));
+        assert!(prune_preserving_tool_pairs(&messages, 0).is_empty());
     }
 }

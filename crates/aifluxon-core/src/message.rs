@@ -2,6 +2,7 @@ use crate::artifact::ArtifactRef;
 use crate::ids::ToolInvocationId;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
+use std::borrow::Cow;
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -44,13 +45,20 @@ pub struct ToolCall {
 }
 
 impl ToolCall {
-    pub fn wire_call_id(&self) -> String {
-        self.provider_call_id
+    pub fn wire_call_id_cow(&self) -> Cow<'_, str> {
+        match self
+            .provider_call_id
             .as_deref()
             .map(str::trim)
             .filter(|id| !id.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| self.id.hyphenated())
+        {
+            Some(id) => Cow::Borrowed(id),
+            None => Cow::Owned(self.id.hyphenated()),
+        }
+    }
+
+    pub fn wire_call_id(&self) -> String {
+        self.wire_call_id_cow().into_owned()
     }
 }
 
@@ -78,14 +86,15 @@ mod tool_invocation_id_serde {
     where
         S: Serializer,
     {
-        serializer.serialize_str(&id.0.hyphenated().to_string())
+        let mut buf = Uuid::encode_buffer();
+        serializer.serialize_str(id.0.hyphenated().encode_lower(&mut buf))
     }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<ToolInvocationId, D::Error>
     where
         D: Deserializer<'de>,
     {
-        let raw = String::deserialize(deserializer)?;
+        let raw = Cow::<'de, str>::deserialize(deserializer)?;
         Uuid::parse_str(&raw)
             .map(ToolInvocationId)
             .map_err(serde::de::Error::custom)
@@ -100,7 +109,10 @@ mod optional_tool_invocation_id_serde {
         S: Serializer,
     {
         match id {
-            Some(id) => serializer.serialize_some(&id.0.hyphenated().to_string()),
+            Some(id) => {
+                let mut buf = Uuid::encode_buffer();
+                serializer.serialize_some(id.0.hyphenated().encode_lower(&mut buf))
+            }
             None => serializer.serialize_none(),
         }
     }
@@ -109,7 +121,7 @@ mod optional_tool_invocation_id_serde {
     where
         D: Deserializer<'de>,
     {
-        Option::<String>::deserialize(deserializer)?
+        Option::<Cow<'de, str>>::deserialize(deserializer)?
             .map(|raw| {
                 Uuid::parse_str(&raw)
                     .map(ToolInvocationId)

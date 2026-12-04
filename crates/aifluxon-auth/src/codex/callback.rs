@@ -27,6 +27,12 @@ pub async fn bind_callback_listener() -> Result<(TcpListener, u16), AuthError> {
 }
 
 pub fn callback_code_from_target(target: &str, expected_state: &str) -> Result<String, AuthError> {
+    if !target.starts_with('/') {
+        return Err(AuthError::new(
+            AuthErrorKind::CallbackProtocol,
+            "Codex login callback address is invalid.",
+        ));
+    }
     let url = Url::parse(&format!("http://localhost{target}")).map_err(|_| {
         AuthError::new(
             AuthErrorKind::CallbackProtocol,
@@ -97,60 +103,81 @@ pub async fn wait_for_callback(
     timeout: Duration,
 ) -> Result<(String, TcpStream), AuthError> {
     let deadline = Instant::now() + timeout;
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(AuthError::new(
-            AuthErrorKind::CallbackTimeout,
-            "Codex authorization timed out.",
-        ));
-    }
-    let (mut stream, _) = tokio::time::timeout(remaining, listener.accept())
-        .await
-        .map_err(|_| {
-            AuthError::new(
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(AuthError::new(
                 AuthErrorKind::CallbackTimeout,
                 "Codex authorization timed out.",
-            )
-        })?
-        .map_err(|error| {
-            AuthError::new(
-                AuthErrorKind::CallbackProtocol,
-                format!("Codex login callback accept failed: {error}"),
-            )
-        })?;
-    let mut request = Vec::new();
-    let mut chunk = [0_u8; 2048];
-    while request.len() < 16 * 1024 && !request.windows(4).any(|part| part == b"\r\n\r\n") {
-        let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+            ));
+        }
+        let (mut stream, _) = tokio::time::timeout(remaining, listener.accept())
             .await
             .map_err(|_| {
                 AuthError::new(
                     AuthErrorKind::CallbackTimeout,
-                    "Codex login callback read timed out.",
+                    "Codex authorization timed out.",
                 )
             })?
             .map_err(|error| {
                 AuthError::new(
                     AuthErrorKind::CallbackProtocol,
-                    format!("Codex login callback read failed: {error}"),
+                    format!("Codex login callback accept failed: {error}"),
                 )
             })?;
-        if read == 0 {
-            break;
+        let mut request = Vec::new();
+        let mut chunk = [0_u8; 2048];
+        let mut read_failed = false;
+        while request.len() < 16 * 1024 && !request.windows(4).any(|part| part == b"\r\n\r\n") {
+            let read_budget = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(5));
+            if read_budget.is_zero() {
+                return Err(AuthError::new(
+                    AuthErrorKind::CallbackTimeout,
+                    "Codex authorization timed out.",
+                ));
+            }
+            match tokio::time::timeout(read_budget, stream.read(&mut chunk)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(read)) => request.extend_from_slice(&chunk[..read]),
+                Ok(Err(_)) | Err(_) => {
+                    read_failed = true;
+                    break;
+                }
+            }
         }
-        request.extend_from_slice(&chunk[..read]);
-    }
-    let first_line = String::from_utf8_lossy(&request)
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .to_string();
-    let target = first_line.split_whitespace().nth(1).unwrap_or_default();
-    match callback_code_from_target(target, expected_state) {
-        Ok(code) => Ok((code, stream)),
-        Err(error) => {
-            write_callback_response(&mut stream, false).await;
-            Err(error)
+        // Ignore speculative browser preconnects or aborted auxiliary sockets.
+        if read_failed || request.is_empty() {
+            continue;
+        }
+        let first_line = String::from_utf8_lossy(&request)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        let mut parts = first_line.split_whitespace();
+        let method = parts.next().unwrap_or_default();
+        let target = parts.next().unwrap_or_default();
+        let path_matches = target.starts_with('/')
+            && Url::parse(&format!("http://localhost{target}"))
+                .ok()
+                .is_some_and(|url| url.path() == CALLBACK_PATH);
+        if method != "GET" || !path_matches {
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let _ = stream.shutdown().await;
+            continue;
+        }
+        match callback_code_from_target(target, expected_state) {
+            Ok(code) => return Ok((code, stream)),
+            Err(error) => {
+                write_callback_response(&mut stream, false).await;
+                return Err(error);
+            }
         }
     }
 }
@@ -180,5 +207,38 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("nope"));
+    }
+
+    #[tokio::test]
+    async fn wait_for_callback_ignores_favicon_and_empty_preconnects() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let waiter = tokio::spawn(async move {
+            wait_for_callback(listener, "expected-state", Duration::from_secs(2)).await
+        });
+
+        // 1. Speculative empty preconnect closed immediately.
+        let preconnect = TcpStream::connect(addr).await.unwrap();
+        drop(preconnect);
+
+        // 2. Browser favicon probe.
+        let mut favicon = TcpStream::connect(addr).await.unwrap();
+        favicon
+            .write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        let _ = favicon.read_to_end(&mut resp).await;
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 404"));
+
+        // 3. Actual OAuth callback.
+        let mut callback = TcpStream::connect(addr).await.unwrap();
+        callback
+            .write_all(b"GET /auth/callback?state=expected-state&code=auth-code-42 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+
+        let (code, _stream) = waiter.await.unwrap().unwrap();
+        assert_eq!(code, "auth-code-42");
     }
 }

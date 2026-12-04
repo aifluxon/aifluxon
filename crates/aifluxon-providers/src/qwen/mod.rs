@@ -230,6 +230,7 @@ pub struct SummaryFilter {
     mode: SummaryFilterMode,
     prefix_buffer: String,
     summary_buffer: String,
+    scanned: usize,
 }
 
 #[derive(PartialEq)]
@@ -239,6 +240,28 @@ enum SummaryFilterMode {
     SuppressingSummary,
 }
 
+fn find_ascii_ignore_case(haystack: &str, needle_lower: &[u8]) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n_len = needle_lower.len();
+    if n_len == 0 || h.len() < n_len {
+        return None;
+    }
+    let first_lower = needle_lower[0];
+    let first_upper = first_lower.to_ascii_uppercase();
+    let mut i = 0;
+    let limit = h.len() - n_len;
+    while i <= limit {
+        let b = h[i];
+        if (b == first_lower || b == first_upper)
+            && h[i..i + n_len].eq_ignore_ascii_case(needle_lower)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 impl SummaryFilter {
     pub fn new(enabled: bool) -> Self {
         Self {
@@ -246,6 +269,7 @@ impl SummaryFilter {
             mode: SummaryFilterMode::Undecided,
             prefix_buffer: String::new(),
             summary_buffer: String::new(),
+            scanned: 0,
         }
     }
 
@@ -263,15 +287,26 @@ impl SummaryFilter {
             SummaryFilterMode::Undecided => {
                 self.prefix_buffer.push_str(delta);
                 let trimmed = self.prefix_buffer.trim_start();
-                let lower = trimmed.to_ascii_lowercase();
                 const TAG: &str = "<summary>";
-                if TAG.starts_with(&lower) {
+                if trimmed.len() <= TAG.len() && TAG[..trimmed.len()].eq_ignore_ascii_case(trimmed)
+                {
+                    if trimmed.len() == TAG.len() {
+                        self.mode = SummaryFilterMode::SuppressingSummary;
+                        self.summary_buffer.push_str(&self.prefix_buffer);
+                        self.prefix_buffer.clear();
+                        self.scanned = self.summary_buffer.len();
+                        return None;
+                    }
                     return None;
                 }
-                if lower.starts_with(TAG) {
+                if trimmed.len() >= TAG.len()
+                    && trimmed.is_char_boundary(TAG.len())
+                    && trimmed[..TAG.len()].eq_ignore_ascii_case(TAG)
+                {
                     self.mode = SummaryFilterMode::SuppressingSummary;
                     self.summary_buffer.push_str(&self.prefix_buffer);
                     self.prefix_buffer.clear();
+                    self.scanned = 0;
                     return self.finish_summary_if_closed();
                 }
 
@@ -282,10 +317,20 @@ impl SummaryFilter {
     }
 
     fn finish_summary_if_closed(&mut self) -> Option<String> {
-        let lower = self.summary_buffer.to_ascii_lowercase();
-        let end_index = lower.find("</summary>")?;
-
-        let after_start = end_index + "</summary>".len();
+        const CLOSE_TAG: &[u8] = b"</summary>";
+        let search_start = self.scanned.saturating_sub(CLOSE_TAG.len() - 1);
+        let mut aligned_start = search_start;
+        while aligned_start > 0 && !self.summary_buffer.is_char_boundary(aligned_start) {
+            aligned_start -= 1;
+        }
+        let Some(rel_index) =
+            find_ascii_ignore_case(&self.summary_buffer[aligned_start..], CLOSE_TAG)
+        else {
+            self.scanned = self.summary_buffer.len();
+            return None;
+        };
+        let end_index = aligned_start + rel_index;
+        let after_start = end_index + CLOSE_TAG.len();
         let after = self.summary_buffer[after_start..].to_string();
         self.summary_buffer.truncate(after_start);
         self.mode = SummaryFilterMode::Passthrough;
@@ -301,15 +346,25 @@ impl SummaryFilter {
         if trimmed.is_empty() {
             return None;
         }
-        let without_open = trimmed
-            .strip_prefix("<summary>")
-            .or_else(|| trimmed.strip_prefix("<SUMMARY>"))
-            .unwrap_or(trimmed);
-        let without_close = without_open
-            .strip_suffix("</summary>")
-            .or_else(|| without_open.strip_suffix("</SUMMARY>"))
-            .unwrap_or(without_open)
-            .trim();
+        const OPEN_LEN: usize = "<summary>".len();
+        const CLOSE_LEN: usize = "</summary>".len();
+        let without_open = if trimmed.len() >= OPEN_LEN
+            && trimmed.is_char_boundary(OPEN_LEN)
+            && trimmed[..OPEN_LEN].eq_ignore_ascii_case("<summary>")
+        {
+            &trimmed[OPEN_LEN..]
+        } else {
+            trimmed
+        };
+        let without_close = if without_open.len() >= CLOSE_LEN
+            && without_open.is_char_boundary(without_open.len() - CLOSE_LEN)
+            && without_open[without_open.len() - CLOSE_LEN..].eq_ignore_ascii_case("</summary>")
+        {
+            &without_open[..without_open.len() - CLOSE_LEN]
+        } else {
+            without_open
+        }
+        .trim();
         if without_close.is_empty() {
             None
         } else {
@@ -336,6 +391,19 @@ impl SummaryFilterSink {
         Self {
             inner,
             filter: Mutex::new(SummaryFilter::new(true)),
+        }
+    }
+
+    pub fn flush(&self) {
+        let tail = self
+            .filter
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .finish();
+        if let Some(tail) = tail {
+            if !tail.is_empty() {
+                self.inner.on_text_delta(&tail);
+            }
         }
     }
 }

@@ -3,27 +3,27 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub struct SessionId(pub Uuid);
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub struct RunId(pub Uuid);
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub struct TurnId(pub Uuid);
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub struct TaskId(pub Uuid);
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub struct ToolInvocationId(pub Uuid);
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub struct OperationId(pub Uuid);
 
@@ -108,11 +108,12 @@ pub fn canonicalize_chat_session_id(raw: &str) -> Result<String, String> {
     }
     let parsed = Uuid::parse_str(raw)
         .map_err(|_| "Chat requests require a valid UUID chatSessionId.".to_string())?;
-    let canonical = parsed.hyphenated().to_string();
+    let mut buf = Uuid::encode_buffer();
+    let canonical = parsed.hyphenated().encode_lower(&mut buf);
     if raw != canonical {
         return Err("Chat requests require a canonical lowercase UUID chatSessionId.".to_string());
     }
-    Ok(canonical)
+    Ok(canonical.to_string())
 }
 
 #[cfg(test)]

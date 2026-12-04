@@ -6,14 +6,15 @@ use aifluxon_api::{
     EncryptedFileSecretStore, ExecutionAuthority, ImageContent, JsonFileProviderStateStore,
     JsonFileSessionStore, MemorySecretStore, Message, ModelRef, NoopRunEventSink,
     OperationDecision, OperationId, OperationMode, PendingOperationDraft, PermissionMode,
-    ProviderBinding, ProviderFeatureRequest, ProviderRegistry, ProviderSessionKey, RunHandle,
-    RunId, RunLimits, RunRequest, RunSnapshot, SessionId, SystemKeyringStore, ToolDecision,
-    ToolDescriptor, ToolEffect, ToolExecutionContext, ToolExecutionError, ToolExecutor,
-    ToolInvocation, ToolPolicy, ToolPolicyInput, ToolRegistry, ToolResult, DEFAULT_SERVICE_NAME,
+    ProviderBinding, ProviderFeatureRequest, ProviderRegistry, ProviderSessionKey, RunEvent,
+    RunEventEnvelope, RunHandle, RunId, RunLimits, RunRequest, RunSnapshot, RunState, SessionId,
+    SystemKeyringStore, ToolDecision, ToolDescriptor, ToolEffect, ToolExecutionContext,
+    ToolExecutionError, ToolExecutor, ToolInvocation, ToolPolicy, ToolPolicyInput, ToolRegistry,
+    ToolResult, DEFAULT_SERVICE_NAME,
 };
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use pyo3::types::PyAny;
+use pyo3::types::{PyAny, PyBool, PyDict, PyList, PyString};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -33,7 +34,7 @@ struct NativeAgent {
     limits: RunLimits,
     tools: Arc<ToolRegistry>,
     registry: Arc<ProviderRegistry>,
-    runs: Mutex<HashMap<String, Arc<AsyncMutex<RunHandle>>>>,
+    runs: Arc<Mutex<HashMap<String, Arc<AsyncMutex<RunHandle>>>>>,
 }
 
 #[pymethods]
@@ -82,7 +83,7 @@ impl NativeAgent {
             },
             tools,
             registry,
-            runs: Mutex::new(HashMap::new()),
+            runs: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -166,7 +167,7 @@ impl NativeAgent {
                 .map(ProviderSessionKey::from_cache_session),
             allowed_tools,
             limits,
-            features: parse_features(value.get("features").map(Value::to_string).as_deref())?,
+            features: parse_features_value(value.get("features"))?,
             authority,
         };
         let handle = py
@@ -237,6 +238,66 @@ impl NativeAgent {
             self.release_run(run_id);
         }
         Ok(event.map(|envelope| envelope_to_json(&envelope).to_string()))
+    }
+
+    fn start_event_pump(&self, py: Python<'_>, run_id: &str, on_batch: Py<PyAny>) -> PyResult<()> {
+        let handle = self.run_handle(run_id)?;
+        let runs = Arc::clone(&self.runs);
+        let inner = self.inner.clone();
+        let run_id_string = run_id.to_string();
+        let parsed_run_id = RunId::parse(run_id).ok();
+        let run_id_py = PyString::new(py, run_id).unbind();
+        RUNTIME.spawn(async move {
+            let mut batch = Vec::with_capacity(128);
+            loop {
+                let count = {
+                    let mut guard = handle.lock().await;
+                    guard.events().recv_batch(&mut batch, 128).await
+                };
+                if count == 0 {
+                    Python::attach(|py| {
+                        let _ = on_batch.bind(py).call1((py.None(),));
+                    });
+                    break;
+                }
+                let mut saw_terminal = false;
+                for envelope in &batch {
+                    if envelope.event.terminal_state().is_some() {
+                        saw_terminal = true;
+                        break;
+                    }
+                }
+                let keep_going = Python::attach(|py| -> bool {
+                    let Ok(py_batch) = batch_to_py_list(py, &batch, &run_id_py) else {
+                        let _ = on_batch.bind(py).call1((py.None(),));
+                        return false;
+                    };
+                    match on_batch.bind(py).call1((py_batch,)) {
+                        Ok(result) => result.extract::<bool>().unwrap_or(true),
+                        Err(_) => false,
+                    }
+                });
+                batch.clear();
+                if saw_terminal {
+                    if keep_going {
+                        Python::attach(|py| {
+                            let _ = on_batch.bind(py).call1((py.None(),));
+                        });
+                    }
+                    break;
+                }
+                if !keep_going {
+                    break;
+                }
+            }
+            runs.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&run_id_string);
+            if let Some(id) = parsed_run_id {
+                let _ = inner.release_run(id);
+            }
+        });
+        Ok(())
     }
 
     fn cancel(&self, py: Python<'_>, run_id: &str) -> PyResult<()> {
@@ -618,14 +679,26 @@ fn parse_features(raw: Option<&str>) -> PyResult<ProviderFeatureRequest> {
         return Ok(ProviderFeatureRequest::default());
     };
     let value: Value = serde_json::from_str(raw).map_err(invalid_request)?;
+    parse_features_value(Some(&value))
+}
+
+fn parse_features_value(value: Option<&Value>) -> PyResult<ProviderFeatureRequest> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(ProviderFeatureRequest::default());
+    };
+    if let Some(obj) = value.as_object() {
+        if obj.is_empty() {
+            return Ok(ProviderFeatureRequest::default());
+        }
+    }
     Ok(ProviderFeatureRequest {
-        web_search: optional_feature_bool(&value, "web_search")?,
-        image_generation: optional_feature_bool(&value, "image_generation")?,
-        reasoning_effort: optional_feature_str(&value, "reasoning_effort")?,
-        thinking_mode: optional_feature_str(&value, "thinking_mode")?,
-        thinking_budget: optional_feature_str(&value, "thinking_budget")?,
-        prompt_cache_key: optional_feature_str(&value, "prompt_cache_key")?,
-        explicit_cache: optional_feature_bool(&value, "explicit_cache")?,
+        web_search: optional_feature_bool(value, "web_search")?,
+        image_generation: optional_feature_bool(value, "image_generation")?,
+        reasoning_effort: optional_feature_str(value, "reasoning_effort")?,
+        thinking_mode: optional_feature_str(value, "thinking_mode")?,
+        thinking_budget: optional_feature_str(value, "thinking_budget")?,
+        prompt_cache_key: optional_feature_str(value, "prompt_cache_key")?,
+        explicit_cache: optional_feature_bool(value, "explicit_cache")?,
     })
 }
 
@@ -667,6 +740,10 @@ fn parse_authority(value: &Value) -> PyResult<Option<ExecutionAuthority>> {
 
 fn parse_content_parts(raw: &str) -> PyResult<Vec<ContentPart>> {
     let value: Value = serde_json::from_str(raw).map_err(invalid_request)?;
+    parse_content_parts_value(&value)
+}
+
+fn parse_content_parts_value(value: &Value) -> PyResult<Vec<ContentPart>> {
     let parts = value
         .as_array()
         .filter(|parts| !parts.is_empty())
@@ -710,8 +787,8 @@ fn parse_python_tool_result(value: Value) -> Result<ToolResult, ToolExecutionErr
     let Some(envelope) = value.get("$aifluxon_tool_result") else {
         return Ok(ToolResult::from_value(value));
     };
-    let content_value = envelope.get("content").cloned().unwrap_or(Value::Null);
-    let content = parse_content_parts(&content_value.to_string())
+    let content_value = envelope.get("content").unwrap_or(&Value::Null);
+    let content = parse_content_parts_value(content_value)
         .map_err(|error| ToolExecutionError::Failed(error.to_string()))?;
     let event_value = envelope
         .get("value")
@@ -880,8 +957,11 @@ impl NativeEncryptedFileSecretStore {
         self.inner.is_unlocked()
     }
 
-    fn unlock(&self, password: &str) -> PyResult<()> {
-        unlock_encrypted_store(&self.inner, password).map_err(map_auth_error)
+    fn unlock(&self, py: Python<'_>, password: &str) -> PyResult<()> {
+        let inner = Arc::clone(&self.inner);
+        let password = password.to_string();
+        py.detach(move || unlock_encrypted_store(&inner, &password))
+            .map_err(map_auth_error)
     }
 
     fn lock(&self) {
@@ -1087,6 +1167,218 @@ impl NativeCodexProvider {
             "account_id": self.inner.account_id(),
         })
         .to_string()
+    }
+}
+
+fn batch_to_py_list<'py>(
+    py: Python<'py>,
+    batch: &[RunEventEnvelope],
+    run_id_py: &Py<PyString>,
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for envelope in batch {
+        list.append(envelope_to_py(py, envelope, run_id_py)?)?;
+    }
+    Ok(list)
+}
+
+fn envelope_to_py<'py>(
+    py: Python<'py>,
+    envelope: &RunEventEnvelope,
+    run_id_py: &Py<PyString>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item(pyo3::intern!(py, "sequence"), envelope.sequence)?;
+    dict.set_item(pyo3::intern!(py, "run_id"), run_id_py.bind(py))?;
+    match &envelope.event {
+        RunEvent::ModelDelta { delta } => {
+            dict.set_item(pyo3::intern!(py, "type"), pyo3::intern!(py, "text_delta"))?;
+            dict.set_item(pyo3::intern!(py, "delta"), delta)?;
+        }
+        RunEvent::ReasoningDelta { delta } => {
+            dict.set_item(
+                pyo3::intern!(py, "type"),
+                pyo3::intern!(py, "reasoning_delta"),
+            )?;
+            dict.set_item(pyo3::intern!(py, "delta"), delta)?;
+        }
+        RunEvent::RunStarted { context } => {
+            dict.set_item(pyo3::intern!(py, "type"), pyo3::intern!(py, "run_started"))?;
+            dict.set_item(
+                pyo3::intern!(py, "session_id"),
+                context.session_id.map(|id| id.hyphenated()),
+            )?;
+            dict.set_item(
+                pyo3::intern!(py, "parent_run_id"),
+                context.parent_run_id.map(|id| id.hyphenated()),
+            )?;
+        }
+        RunEvent::StateChanged { state } => {
+            dict.set_item(
+                pyo3::intern!(py, "type"),
+                pyo3::intern!(py, "state_changed"),
+            )?;
+            let state_str = match state {
+                RunState::Running => "running",
+                RunState::AwaitingOperation => "awaiting_operation",
+                RunState::Completed => "completed",
+                RunState::Failed => "failed",
+                RunState::Cancelled => "cancelled",
+            };
+            dict.set_item(pyo3::intern!(py, "state"), state_str)?;
+        }
+        RunEvent::ToolStarted {
+            invocation_id,
+            name,
+            arguments,
+        } => {
+            dict.set_item(pyo3::intern!(py, "type"), pyo3::intern!(py, "tool_started"))?;
+            dict.set_item(
+                pyo3::intern!(py, "invocation_id"),
+                invocation_id.hyphenated(),
+            )?;
+            dict.set_item(pyo3::intern!(py, "name"), name)?;
+            dict.set_item(
+                pyo3::intern!(py, "arguments"),
+                json_value_to_py(py, arguments)?,
+            )?;
+        }
+        RunEvent::ToolFinished {
+            invocation_id,
+            name,
+            result,
+        } => {
+            dict.set_item(
+                pyo3::intern!(py, "type"),
+                pyo3::intern!(py, "tool_finished"),
+            )?;
+            dict.set_item(
+                pyo3::intern!(py, "invocation_id"),
+                invocation_id.hyphenated(),
+            )?;
+            dict.set_item(pyo3::intern!(py, "name"), name)?;
+            dict.set_item(pyo3::intern!(py, "result"), json_value_to_py(py, result)?)?;
+        }
+        RunEvent::OperationRequested { operation } => {
+            dict.set_item(
+                pyo3::intern!(py, "type"),
+                pyo3::intern!(py, "operation_requested"),
+            )?;
+            let op_dict = PyDict::new(py);
+            op_dict.set_item(pyo3::intern!(py, "id"), operation.id.hyphenated())?;
+            op_dict.set_item(pyo3::intern!(py, "run_id"), operation.run_id.hyphenated())?;
+            op_dict.set_item(
+                pyo3::intern!(py, "invocation_id"),
+                operation.invocation_id.map(|id| id.hyphenated()),
+            )?;
+            op_dict.set_item(
+                pyo3::intern!(py, "effect"),
+                format!("{:?}", operation.effect),
+            )?;
+            let mode_str = match operation.mode {
+                OperationMode::BlockingApproval => "blocking_approval",
+                OperationMode::DeferredCommit => "deferred_commit",
+            };
+            op_dict.set_item(pyo3::intern!(py, "mode"), mode_str)?;
+            op_dict.set_item(pyo3::intern!(py, "summary"), &operation.summary)?;
+            op_dict.set_item(
+                pyo3::intern!(py, "payload"),
+                json_value_to_py(py, &operation.payload)?,
+            )?;
+            dict.set_item(pyo3::intern!(py, "operation"), op_dict)?;
+        }
+        RunEvent::UsageUpdated { usage } => {
+            dict.set_item(
+                pyo3::intern!(py, "type"),
+                pyo3::intern!(py, "usage_updated"),
+            )?;
+            dict.set_item(pyo3::intern!(py, "usage"), json_value_to_py(py, usage)?)?;
+        }
+        RunEvent::ArtifactProduced { artifact } => {
+            dict.set_item(
+                pyo3::intern!(py, "type"),
+                pyo3::intern!(py, "artifact_produced"),
+            )?;
+            dict.set_item(pyo3::intern!(py, "artifact"), artifact.as_str())?;
+        }
+        RunEvent::Completed { output } => {
+            dict.set_item(pyo3::intern!(py, "type"), pyo3::intern!(py, "completed"))?;
+            let out_list = PyList::empty(py);
+            for message in output {
+                let value = serde_json::to_value(message).unwrap_or(Value::Null);
+                out_list.append(json_value_to_py(py, &value)?)?;
+            }
+            dict.set_item(pyo3::intern!(py, "output"), out_list)?;
+        }
+        RunEvent::Failed { message, error } => {
+            dict.set_item(pyo3::intern!(py, "type"), pyo3::intern!(py, "failed"))?;
+            dict.set_item(pyo3::intern!(py, "message"), message)?;
+            if let Some(error) = error {
+                dict.set_item(pyo3::intern!(py, "error_code"), error.code.as_str())?;
+                let error_kind = match error.code {
+                    c if c == aifluxon_api::ProviderError::cancelled().code => "Cancelled",
+                    other => {
+                        if other.as_str() == "PROVIDER_RATE_LIMITED" {
+                            "RateLimited"
+                        } else if other.as_str() == "PROVIDER_BUDGET_EXCEEDED" {
+                            "BudgetExceeded"
+                        } else if other.is_retryable() {
+                            "Transient"
+                        } else {
+                            "Provider"
+                        }
+                    }
+                };
+                dict.set_item(pyo3::intern!(py, "error_kind"), error_kind)?;
+                dict.set_item(pyo3::intern!(py, "http_status"), error.http_status)?;
+                dict.set_item(
+                    pyo3::intern!(py, "retry_after_ms"),
+                    error
+                        .retry_after
+                        .map(|delay| delay.as_millis().min(u64::MAX as u128) as u64),
+                )?;
+            }
+        }
+        RunEvent::Cancelled => {
+            dict.set_item(pyo3::intern!(py, "type"), pyo3::intern!(py, "cancelled"))?;
+        }
+    }
+    Ok(dict)
+}
+
+fn json_value_to_py(py: Python<'_>, value: &Value) -> PyResult<Py<PyAny>> {
+    match value {
+        Value::Null => Ok(py.None()),
+        Value::Bool(b) => Ok(PyBool::new(py, *b).to_owned().into_any().unbind()),
+        Value::Number(num) => {
+            if let Some(i) = num.as_i64() {
+                Ok(i.into_pyobject(py)?.into_any().unbind())
+            } else if let Some(u) = num.as_u64() {
+                Ok(u.into_pyobject(py)?.into_any().unbind())
+            } else {
+                Ok(num
+                    .as_f64()
+                    .unwrap_or(0.0)
+                    .into_pyobject(py)?
+                    .into_any()
+                    .unbind())
+            }
+        }
+        Value::String(s) => Ok(PyString::new(py, s).into_any().unbind()),
+        Value::Array(items) => {
+            let list = PyList::empty(py);
+            for item in items {
+                list.append(json_value_to_py(py, item)?)?;
+            }
+            Ok(list.into_any().unbind())
+        }
+        Value::Object(map) => {
+            let dict = PyDict::new(py);
+            for (k, v) in map {
+                dict.set_item(k, json_value_to_py(py, v)?)?;
+            }
+            Ok(dict.into_any().unbind())
+        }
     }
 }
 
