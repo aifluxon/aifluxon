@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.3.2 - 2026-12-05
+
+- Replace per-run Python event polling threads with a Tokio-native batched push pump and direct PyO3 dict serialization, eliminating ThreadPoolExecutor exhaustion deadlocks under concurrent approval-paused runs and speeding up Python SSE streaming.
+- Add zero-copy SSE event callback parsing (`push_with`) with full EventSource newline boundaries and a zero-`serde_json::Value` borrowed Serde fast path for Chat Completions and Responses streaming deltas.
+- Precompile Arc-shared JSON Schema tool validators, optimize context prefix hashing/pruning and `JsonFileSessionStore` incremental indexing, and switch `RunTable` and `OperationStore` to fine-grained per-run/indexed locking with deadline wakeups.
+- Harden concurrency, security, and protocol boundaries: cancel sibling approval waits on parallel tool failure, bound `ToolCallAssembler` slots and `InMemoryRunCheckpointStore` retention, validate `SkillId` on deserialization, bound Argon2 parameters with key zeroization in `EncryptedFileSecretStore`, coalesce concurrent Codex OAuth refreshes, and redact Bearer credentials.
+
 ## 0.3.1 - 2026-11-16
 
 - Add structured ProviderError failures with machine-readable codes, HTTP status, and retry delays.

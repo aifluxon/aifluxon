@@ -25,7 +25,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  AIFLUXON_VERSION: "0.3.1"
+  AIFLUXON_VERSION: "0.3.2"
 
 jobs:
   release-contract:
