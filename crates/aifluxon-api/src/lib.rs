@@ -47,21 +47,23 @@ pub use web_tools::register_deepseek_web_tools;
 pub use workspace::{EmptyWorkspace, Workspace};
 
 pub use aifluxon_core::{
-    AgentFilesystemScope, ArtifactRef, CapabilityId, ContentPart, ContinuationReason,
-    ExecutionAuthority, ImageContent, Message, MessageRole, ModelEventSink, ModelProvider,
-    ModelRef, ModelTurn, ModelTurnRequest, NoopModelEventSink, OperationDecision, OperationId,
-    OperationMode, PendingOperation, PendingOperationDraft, PermissionMode, ProviderCapabilities,
-    ProviderError, ProviderFeatureRequest, ProviderId, ProviderSessionKey, ProviderTerminal,
-    RunContext, RunId, RunLimits, RunRequest, RunState, SessionId, ToolCall, ToolDescriptor,
-    ToolEffect, ToolInvocationId,
+    sanitize_error_identifier, AgentFilesystemScope, ArtifactRef, CapabilityId, ContentPart,
+    ContinuationReason, ExecutionAuthority, ImageContent, Message, MessageRole, ModelEventSink,
+    ModelProvider, ModelRef, ModelTurn, ModelTurnRequest, NoopModelEventSink, OperationDecision,
+    OperationId, OperationMode, PendingOperation, PendingOperationDraft, PermissionMode,
+    ProviderCapabilities, ProviderError, ProviderErrorCode, ProviderFeatureRequest, ProviderId,
+    ProviderSessionKey, ProviderTerminal, RunContext, RunId, RunLimits, RunRequest, RunState,
+    SessionId, StreamContentBoundary, TokenUsage, ToolCall, ToolCallDelta, ToolDescriptor,
+    ToolEffect, ToolInvocationId, UpstreamErrorDetails,
 };
 pub use aifluxon_runtime::{
-    AllowAllToolPolicy, InMemoryProviderStateStore, InMemoryRunCheckpointStore,
-    InMemorySessionStore, JsonFileProviderStateStore, JsonFileSessionStore, ProviderStateRecord,
-    ProviderStateStore, RegisteredTool, RunCheckpoint, RunCheckpointStore, SessionRecord,
-    SessionStore, SessionSummary, StoreError, ToolDecision, ToolExecutionContext,
-    ToolExecutionError, ToolExecutor, ToolInvocation, ToolPolicyInput, ToolRegistry,
-    ToolRegistryError, ToolResult,
+    AllowAllToolPolicy, DynamicToolResolver, InMemoryProviderStateStore,
+    InMemoryRunCheckpointStore, InMemorySessionStore, JsonFileProviderStateStore,
+    JsonFileSessionStore, ProviderStateRecord, ProviderStateStore, RegisteredTool, RunCheckpoint,
+    RunCheckpointStore, RuntimeRecoveryPolicy, SessionRecord, SessionStore, SessionSummary,
+    StoreError, ToolAdvertisementFilter, ToolDecision, ToolExecutionContext, ToolExecutionError,
+    ToolExecutor, ToolInvocation, ToolPolicyInput, ToolRegistry, ToolRegistryError, ToolResult,
+    UnregisteredToolPolicy,
 };
 
 #[cfg(test)]

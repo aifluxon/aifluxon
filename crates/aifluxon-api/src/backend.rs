@@ -91,6 +91,7 @@ pub(crate) struct BackendConfiguration {
     pub session_store: Arc<dyn SessionStore>,
     pub provider_state_store: Arc<dyn ProviderStateStore>,
     pub checkpoint_store: Arc<dyn RunCheckpointStore>,
+    pub recovery_policy: aifluxon_runtime::RuntimeRecoveryPolicy,
 }
 
 #[derive(Clone)]
@@ -270,8 +271,18 @@ impl Aifluxon {
         let session_store = self.configuration.session_store.clone();
         let provider_state_store = self.configuration.provider_state_store.clone();
         let provider_id = request.model.provider;
+        let recovery_policy = if request.allowed_tools.is_some() {
+            // Explicit tool allowlists always fail closed on disallowed tool calls.
+            aifluxon_runtime::RuntimeRecoveryPolicy {
+                unregistered_tool_policy: aifluxon_runtime::UnregisteredToolPolicy::Fail,
+                ..self.configuration.recovery_policy
+            }
+        } else {
+            self.configuration.recovery_policy
+        };
         tokio::spawn(async move {
-            let coordinator = AgentCoordinator::for_run(table.clone(), context.run_id);
+            let coordinator = AgentCoordinator::for_run(table.clone(), context.run_id)
+                .with_recovery_policy(recovery_policy);
             let sink: Arc<dyn ModelEventSink> = Arc::new(RuntimeModelSink {
                 table: table.clone(),
                 run_id: context.run_id,
@@ -559,6 +570,24 @@ impl ModelEventSink for RuntimeModelSink {
                 delta: delta.to_string(),
             },
         );
+    }
+
+    fn on_tool_call_delta(&self, delta: aifluxon_core::ToolCallDelta<'_>) {
+        let _ = self.table.emit(
+            &self.run_id,
+            RunEvent::ToolCallDelta {
+                slot: delta.slot,
+                call_id: delta.call_id.map(str::to_string),
+                name_delta: delta.name_delta.map(str::to_string),
+                arguments_delta: delta.arguments_delta.map(str::to_string),
+            },
+        );
+    }
+
+    fn on_boundary(&self, boundary: aifluxon_core::StreamContentBoundary) {
+        let _ = self
+            .table
+            .emit(&self.run_id, RunEvent::ContentBoundary { boundary });
     }
 
     fn on_usage(&self, usage: &serde_json::Value) {

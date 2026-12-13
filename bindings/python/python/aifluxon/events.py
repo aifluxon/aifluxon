@@ -38,6 +38,25 @@ class ReasoningDelta:
 
 
 @dataclass(frozen=True, slots=True)
+class ToolCallDelta:
+    sequence: int
+    run_id: str
+    slot: int
+    call_id: str | None = None
+    name_delta: str | None = None
+    arguments_delta: str | None = None
+    type: str = "tool_call_delta"
+
+
+@dataclass(frozen=True, slots=True)
+class ContentBoundary:
+    sequence: int
+    run_id: str
+    boundary: str
+    type: str = "content_boundary"
+
+
+@dataclass(frozen=True, slots=True)
 class ToolStarted:
     sequence: int
     run_id: str
@@ -107,6 +126,10 @@ class Failed:
     error_kind: str | None = None
     http_status: int | None = None
     retry_after_ms: int | None = None
+    upstream_code: str | None = None
+    upstream_type: str | None = None
+    upstream_param: str | None = None
+    request_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,6 +144,8 @@ Event = (
     | StateChanged
     | TextDelta
     | ReasoningDelta
+    | ToolCallDelta
+    | ContentBoundary
     | ToolStarted
     | ToolFinished
     | OperationRequested
@@ -158,6 +183,22 @@ def event_from_payload(payload: Mapping[str, Any]) -> Event:
             sequence=sequence,
             run_id=run_id,
             delta=delta if type(delta) is str else str(delta or ""),
+        )
+    if event_type == "tool_call_delta":
+        raw_slot = payload.get("slot", 0)
+        return ToolCallDelta(
+            sequence=sequence,
+            run_id=run_id,
+            slot=raw_slot if type(raw_slot) is int else int(raw_slot),
+            call_id=payload.get("call_id"),
+            name_delta=payload.get("name_delta"),
+            arguments_delta=payload.get("arguments_delta"),
+        )
+    if event_type == "content_boundary":
+        return ContentBoundary(
+            sequence=sequence,
+            run_id=run_id,
+            boundary=str(payload.get("boundary") or ""),
         )
     if event_type == "run_started":
         return RunStarted(
@@ -201,9 +242,17 @@ def event_from_payload(payload: Mapping[str, Any]) -> Event:
         return Completed(sequence=sequence, run_id=run_id, output=list(output))
     if event_type == "failed":
         return Failed(
-            sequence=sequence, run_id=run_id, message=str(payload.get("message") or ""),
-            error_code=payload.get("error_code"), error_kind=payload.get("error_kind"),
-            http_status=payload.get("http_status"), retry_after_ms=payload.get("retry_after_ms"),
+            sequence=sequence,
+            run_id=run_id,
+            message=str(payload.get("message") or ""),
+            error_code=payload.get("error_code"),
+            error_kind=payload.get("error_kind"),
+            http_status=payload.get("http_status"),
+            retry_after_ms=payload.get("retry_after_ms"),
+            upstream_code=payload.get("upstream_code"),
+            upstream_type=payload.get("upstream_type"),
+            upstream_param=payload.get("upstream_param"),
+            request_id=payload.get("request_id"),
         )
     if event_type == "cancelled":
         return Cancelled(sequence=sequence, run_id=run_id)

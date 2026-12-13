@@ -8,9 +8,9 @@ use aifluxon_api::{
     OperationDecision, OperationId, OperationMode, PendingOperationDraft, PermissionMode,
     ProviderBinding, ProviderFeatureRequest, ProviderRegistry, ProviderSessionKey, RunEvent,
     RunEventEnvelope, RunHandle, RunId, RunLimits, RunRequest, RunSnapshot, RunState, SessionId,
-    SystemKeyringStore, ToolDecision, ToolDescriptor, ToolEffect, ToolExecutionContext,
-    ToolExecutionError, ToolExecutor, ToolInvocation, ToolPolicy, ToolPolicyInput, ToolRegistry,
-    ToolResult, DEFAULT_SERVICE_NAME,
+    StreamContentBoundary, SystemKeyringStore, ToolDecision, ToolDescriptor, ToolEffect,
+    ToolExecutionContext, ToolExecutionError, ToolExecutor, ToolInvocation, ToolPolicy,
+    ToolPolicyInput, ToolRegistry, ToolResult, DEFAULT_SERVICE_NAME,
 };
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -699,6 +699,7 @@ fn parse_features_value(value: Option<&Value>) -> PyResult<ProviderFeatureReques
         thinking_budget: optional_feature_str(value, "thinking_budget")?,
         prompt_cache_key: optional_feature_str(value, "prompt_cache_key")?,
         explicit_cache: optional_feature_bool(value, "explicit_cache")?,
+        ephemeral_instructions: optional_feature_str(value, "ephemeral_instructions")?,
     })
 }
 
@@ -1202,6 +1203,38 @@ fn envelope_to_py<'py>(
             )?;
             dict.set_item(pyo3::intern!(py, "delta"), delta)?;
         }
+        RunEvent::ToolCallDelta {
+            slot,
+            call_id,
+            name_delta,
+            arguments_delta,
+        } => {
+            dict.set_item(
+                pyo3::intern!(py, "type"),
+                pyo3::intern!(py, "tool_call_delta"),
+            )?;
+            dict.set_item(pyo3::intern!(py, "slot"), *slot)?;
+            if let Some(call_id) = call_id {
+                dict.set_item(pyo3::intern!(py, "call_id"), call_id)?;
+            }
+            if let Some(name_delta) = name_delta {
+                dict.set_item(pyo3::intern!(py, "name_delta"), name_delta)?;
+            }
+            if let Some(arguments_delta) = arguments_delta {
+                dict.set_item(pyo3::intern!(py, "arguments_delta"), arguments_delta)?;
+            }
+        }
+        RunEvent::ContentBoundary { boundary } => {
+            dict.set_item(
+                pyo3::intern!(py, "type"),
+                pyo3::intern!(py, "content_boundary"),
+            )?;
+            let boundary_str = match boundary {
+                StreamContentBoundary::ReasoningPart => "reasoning_part",
+                StreamContentBoundary::TextMessage => "text_message",
+            };
+            dict.set_item(pyo3::intern!(py, "boundary"), boundary_str)?;
+        }
         RunEvent::RunStarted { context } => {
             dict.set_item(pyo3::intern!(py, "type"), pyo3::intern!(py, "run_started"))?;
             dict.set_item(
@@ -1320,7 +1353,7 @@ fn envelope_to_py<'py>(
                     other => {
                         if other.as_str() == "PROVIDER_RATE_LIMITED" {
                             "RateLimited"
-                        } else if other.as_str() == "PROVIDER_BUDGET_EXCEEDED" {
+                        } else if other.as_str() == "RUN_BUDGET_EXCEEDED" {
                             "BudgetExceeded"
                         } else if other.is_retryable() {
                             "Transient"
@@ -1337,6 +1370,18 @@ fn envelope_to_py<'py>(
                         .retry_after
                         .map(|delay| delay.as_millis().min(u64::MAX as u128) as u64),
                 )?;
+                if let Some(upstream_code) = error.upstream_code() {
+                    dict.set_item(pyo3::intern!(py, "upstream_code"), upstream_code)?;
+                }
+                if let Some(upstream_type) = error.upstream_type() {
+                    dict.set_item(pyo3::intern!(py, "upstream_type"), upstream_type)?;
+                }
+                if let Some(upstream_param) = error.upstream_param() {
+                    dict.set_item(pyo3::intern!(py, "upstream_param"), upstream_param)?;
+                }
+                if let Some(request_id) = error.request_id() {
+                    dict.set_item(pyo3::intern!(py, "request_id"), request_id)?;
+                }
             }
         }
         RunEvent::Cancelled => {

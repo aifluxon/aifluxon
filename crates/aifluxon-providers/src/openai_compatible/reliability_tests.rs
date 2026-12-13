@@ -37,6 +37,7 @@ impl OpenAiTransport for Script {
                 status,
                 content_type: Some("text/event-stream".into()),
                 retry_after: self.retry_after,
+                request_id: None,
             },
             stream,
         ))
@@ -440,4 +441,294 @@ async fn instance_read_timeout_is_applied_to_response_body() {
     );
     assert!(!error.message.contains("secret"));
     server.join().unwrap();
+}
+
+#[tokio::test]
+async fn sse_transient_server_error_retries_and_redacts_prose_while_quota_error_fails_closed() {
+    // 1. Transient SSE error (server_error) auto-retries when unpublished and redacts prose.
+    let sse_transient = concat!(
+        "event: error\n",
+        "data: {\"type\":\"error\",\"error\":{\"code\":\"server_error\",\"type\":\"server_error\",\"message\":\"secret upstream stack trace\"}}\n\n"
+    );
+    let sse_ok = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"recovered\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"recovered\"}]}]}}\n\n"
+    );
+    let (provider, script, request) = setup(
+        "codex",
+        OpenAiApiMode::Responses,
+        vec![(200, sse_transient.to_string()), (200, sse_ok.to_string())],
+        false,
+        None,
+    );
+    let turn = provider
+        .next_turn(request, Arc::new(NoopModelEventSink))
+        .await
+        .expect("transient SSE server_error should auto-retry");
+    assert_eq!(turn.text, "recovered");
+    assert_eq!(*script.count.lock().unwrap(), 2);
+
+    // 2. Quota exhaustion SSE error does NOT retry, preserves safe upstream_code, and redacts prose.
+    let sse_quota = concat!(
+        "event: error\n",
+        "data: {\"type\":\"error\",\"error\":{\"code\":\"usage_limit_exceeded\",\"type\":\"insufficient_quota\",\"message\":\"account secret email@example.com\"}}\n\n"
+    );
+    let (provider, script, request) = setup(
+        "codex",
+        OpenAiApiMode::Responses,
+        vec![(200, sse_quota.to_string())],
+        false,
+        None,
+    );
+    let err = provider
+        .next_turn(request, Arc::new(NoopModelEventSink))
+        .await
+        .unwrap_err();
+    assert_eq!(*script.count.lock().unwrap(), 1);
+    assert_eq!(err.code, aifluxon_core::ProviderErrorCode::FinishError);
+    assert_eq!(err.upstream_code(), Some("usage_limit_exceeded"));
+    assert_eq!(err.upstream_type(), Some("insufficient_quota"));
+    assert!(!err.message.contains("email@example.com"));
+    assert!(!err.message.contains("account secret"));
+}
+
+#[tokio::test]
+async fn responses_empty_completed_output_hydrates_from_output_item_done_and_emits_deltas_and_boundaries(
+) {
+    use aifluxon_core::{StreamContentBoundary, ToolCallDelta};
+
+    struct RecordedDelta {
+        call_id: Option<String>,
+        name: Option<String>,
+        args: Option<String>,
+    }
+    #[derive(Default)]
+    struct RecordingSink {
+        tool_deltas: Mutex<Vec<RecordedDelta>>,
+        boundaries: Mutex<Vec<StreamContentBoundary>>,
+    }
+    impl aifluxon_core::ModelEventSink for RecordingSink {
+        fn on_text_delta(&self, _delta: &str) {}
+        fn on_reasoning_delta(&self, _delta: &str) {}
+        fn on_tool_call_delta(&self, delta: ToolCallDelta<'_>) {
+            self.tool_deltas.lock().unwrap().push(RecordedDelta {
+                call_id: delta.call_id.map(str::to_string),
+                name: delta.name_delta.map(str::to_string),
+                args: delta.arguments_delta.map(str::to_string),
+            });
+        }
+        fn on_boundary(&self, boundary: StreamContentBoundary) {
+            self.boundaries.lock().unwrap().push(boundary);
+        }
+    }
+
+    let sse = concat!(
+        "data: {\"type\":\"response.reasoning_summary_text.delta\",\"summary_index\":0,\"delta\":\"part one\"}\n\n",
+        "data: {\"type\":\"response.reasoning_summary_text.delta\",\"summary_index\":1,\"delta\":\"part two\"}\n\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"message\",\"role\":\"assistant\"}}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"delta\":\"hello\"}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\"}]}}\n\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{\"type\":\"message\",\"role\":\"assistant\"}}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":2,\"delta\":\" world\"}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":2,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\" world\"}]}}\n\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":3,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_42\",\"name\":\"run_sim\"}}\n\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":3,\"delta\":\"{\\\"n\\\":1}\"}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":3,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_42\",\"name\":\"run_sim\",\"arguments\":\"{\\\"n\\\":1}\"}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n"
+    );
+
+    let (provider, _, request) = setup(
+        "openai",
+        OpenAiApiMode::Responses,
+        vec![(200, sse.to_string())],
+        false,
+        None,
+    );
+    let sink = Arc::new(RecordingSink::default());
+    let turn = provider
+        .next_turn(request, sink.clone())
+        .await
+        .expect("empty completed output should hydrate cleanly from output_item.done");
+
+    assert_eq!(turn.text, "hello world");
+    assert_eq!(turn.tool_calls.len(), 1);
+    assert_eq!(turn.tool_calls[0].name, "run_sim");
+    assert_eq!(turn.tool_calls[0].arguments, json!({ "n": 1 }));
+    let terminal_output = turn.opaque["terminal_output"].as_array().unwrap();
+    assert_eq!(terminal_output.len(), 3);
+
+    {
+        let boundaries = sink.boundaries.lock().unwrap();
+        assert_eq!(
+            *boundaries,
+            vec![
+                StreamContentBoundary::ReasoningPart,
+                StreamContentBoundary::TextMessage
+            ]
+        );
+        let deltas = sink.tool_deltas.lock().unwrap();
+        assert!(deltas.iter().any(|delta| {
+            delta.call_id.as_deref() == Some("call_42") && delta.name.as_deref() == Some("run_sim")
+        }));
+        assert!(deltas
+            .iter()
+            .any(|delta| delta.args.as_deref() == Some("{\"n\":1}")));
+    }
+
+    // Also verify Chat Completions streaming emits ToolCallDelta incrementally.
+    let chat_sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_cc\",\"function\":{\"name\":\"calc\",\"arguments\":\"{\\\"x\\\":\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"2}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let (chat_provider, _, chat_request) = setup(
+        "openai",
+        OpenAiApiMode::ChatCompletions,
+        vec![(200, chat_sse.to_string())],
+        false,
+        None,
+    );
+    let chat_sink = Arc::new(RecordingSink::default());
+    let chat_turn = chat_provider
+        .next_turn(chat_request, chat_sink.clone())
+        .await
+        .unwrap();
+    assert_eq!(chat_turn.tool_calls.len(), 1);
+    assert_eq!(chat_turn.tool_calls[0].arguments, json!({ "x": 2 }));
+    let chat_deltas = chat_sink.tool_deltas.lock().unwrap();
+    assert_eq!(chat_deltas.len(), 2);
+    assert_eq!(chat_deltas[0].call_id.as_deref(), Some("call_cc"));
+    assert_eq!(chat_deltas[0].name.as_deref(), Some("calc"));
+    assert_eq!(chat_deltas[0].args.as_deref(), Some("{\"x\":"));
+    assert_eq!(chat_deltas[1].args.as_deref(), Some("2}"));
+}
+
+#[tokio::test]
+async fn wire_hook_request_id_and_ephemeral_instructions_preserve_prefix_cache() {
+    struct HeaderAndBodyHook;
+    impl OpenAiWireHook for HeaderAndBodyHook {
+        fn before_send(
+            &self,
+            ctx: &WireRequestContext<'_>,
+            wire: &mut OpenAiWireRequest,
+        ) -> Result<(), ProviderError> {
+            wire.extra_headers.push((
+                "x-custom-model".to_string(),
+                ctx.model_request.model.clone(),
+            ));
+            if let Some(obj) = wire.body.as_object_mut() {
+                obj.insert("hook_tag".to_string(), json!("applied"));
+            }
+            Ok(())
+        }
+    }
+
+    struct InspectingTransport {
+        captured: Mutex<Vec<OpenAiWireRequest>>,
+        request_id: String,
+    }
+    #[async_trait::async_trait]
+    impl OpenAiTransport for InspectingTransport {
+        async fn execute(&self, _: OpenAiWireRequest) -> Result<OpenAiWireResponse, ProviderError> {
+            unreachable!()
+        }
+        async fn stream(
+            &self,
+            wire: OpenAiWireRequest,
+        ) -> Result<(OpenAiStreamHead, OpenAiBodyStream), ProviderError> {
+            self.captured.lock().unwrap().push(wire);
+            let sse = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n";
+            let stream: OpenAiBodyStream = Box::pin(futures_util::stream::iter(vec![Ok(sse
+                .as_bytes()
+                .to_vec())]));
+            let mut head = OpenAiStreamHead::new(200);
+            head.content_type = Some("text/event-stream".to_string());
+            head.request_id = Some(self.request_id.clone());
+            Ok((head, stream))
+        }
+    }
+
+    let transport = Arc::new(InspectingTransport {
+        captured: Mutex::new(Vec::new()),
+        request_id: "req_abc123".to_string(),
+    });
+    let config = OpenAiCompatibleConfig::new(
+        "openai",
+        "https://provider.invalid/v1",
+        "secret",
+        OpenAiApiMode::Responses,
+        false,
+    )
+    .with_promote_static_instructions_to_developer(true)
+    .with_wire_hook(Arc::new(HeaderAndBodyHook));
+
+    let provider = OpenAiCompatibleProvider::with_transport(config, transport.clone());
+    let request = ModelTurnRequest {
+        model: "gpt-5.4".to_string(),
+        messages: vec![
+            aifluxon_core::Message {
+                role: aifluxon_core::MessageRole::System,
+                content: vec![aifluxon_core::ContentPart::Text(
+                    "Static cached system prompt".to_string(),
+                )],
+                tool_calls: vec![],
+                tool_call_id: None,
+                provider_state: None,
+            },
+            aifluxon_core::Message {
+                role: aifluxon_core::MessageRole::User,
+                content: vec![aifluxon_core::ContentPart::Text("hi".to_string())],
+                tool_calls: vec![],
+                tool_call_id: None,
+                provider_state: None,
+            },
+        ],
+        tools: vec![],
+        session_key: ProviderSessionKey::from_cache_session("hook-test"),
+        run_id: RunId::new(),
+        opaque_state: None,
+        features: ProviderFeatureRequest {
+            ephemeral_instructions: Some("Turn-specific dynamic reminder".to_string()),
+            ..Default::default()
+        },
+    };
+
+    let turn = provider
+        .next_turn(request.clone(), Arc::new(NoopModelEventSink))
+        .await
+        .unwrap();
+    assert_eq!(turn.request_id(), Some("req_abc123"));
+
+    let captured = transport.captured.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    assert!(captured[0]
+        .extra_headers
+        .iter()
+        .any(|(k, v)| k == "x-custom-model" && v == "gpt-5.4"));
+    assert_eq!(captured[0].body["hook_tag"], "applied");
+    assert_eq!(
+        captured[0].body["instructions"],
+        "Turn-specific dynamic reminder"
+    );
+    assert_eq!(captured[0].body["input"][0]["role"], "developer");
+    assert_eq!(
+        captured[0].body["input"][0]["content"][0]["type"],
+        "input_text"
+    );
+    assert_eq!(
+        captured[0].body["input"][0]["content"][0]["text"],
+        "Static cached system prompt"
+    );
+    assert_eq!(captured[0].body["input"][1]["role"], "user");
+
+    // Chat Completions inserts ephemeral_instructions immediately before the latest user message,
+    // preserving the static system prompt prefix.
+    let chat_body = build_chat_completions_body(&request);
+    let msgs = chat_body["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 3);
+    assert_eq!(msgs[0]["role"], "system");
+    assert_eq!(msgs[0]["content"], "Static cached system prompt");
+    assert_eq!(msgs[1]["role"], "system");
+    assert_eq!(msgs[1]["content"], "Turn-specific dynamic reminder");
+    assert_eq!(msgs[2]["role"], "user");
 }

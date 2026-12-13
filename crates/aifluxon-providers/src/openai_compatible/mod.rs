@@ -32,12 +32,34 @@ use tracing::Instrument;
 
 pub use chat_completions::{build_chat_completions_body, ChatCompletionsTurnAssembler};
 pub use decorate::effective_api_mode;
-pub use responses::{build_responses_body, ResponsesTurnAssembler};
+pub use responses::{
+    build_responses_body, build_responses_body_with_options, ResponsesTurnAssembler,
+};
 pub use streaming::{
     decode_chat_response, decode_chat_response_with, decode_responses_response,
     decode_responses_response_with, LiveStreamDecoder as OpenAiStreamDecoder,
 };
 pub use tools::descriptor_to_openai_tool;
+
+/// Typed context passed to [`OpenAiWireHook::before_send`] right before a wire
+/// request is handed to [`OpenAiTransport`].
+pub struct WireRequestContext<'a> {
+    pub model_request: &'a ModelTurnRequest,
+    pub api_mode: OpenAiApiMode,
+    pub family: ApiFamily,
+}
+
+/// First-class per-request wire middleware hook for modifying outbound headers,
+/// URL, or JSON body with full typed access to [`ModelTurnRequest`].
+pub trait OpenAiWireHook: Send + Sync {
+    fn before_send(
+        &self,
+        _ctx: &WireRequestContext<'_>,
+        _wire: &mut OpenAiWireRequest,
+    ) -> Result<(), ProviderError> {
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OpenAiApiMode {
@@ -84,6 +106,12 @@ pub struct OpenAiCompatibleConfig {
     pub parallel_tool_calls: bool,
     pub include_stream_usage: bool,
     pub chatgpt_account_id: Option<String>,
+    /// When `true` in Responses API mode, leading static system instructions are
+    /// promoted into `input[0]` (`role: "developer"`) so top-level `instructions`
+    /// only carries per-turn `ephemeral_instructions`, maximizing prefix caching.
+    pub promote_static_instructions_to_developer: bool,
+    /// First-class wire hooks executed in order before every `OpenAiTransport::stream` call.
+    pub wire_hooks: Vec<Arc<dyn OpenAiWireHook>>,
 }
 
 impl std::fmt::Debug for OpenAiCompatibleConfig {
@@ -104,6 +132,11 @@ impl std::fmt::Debug for OpenAiCompatibleConfig {
             .field("parallel_tool_calls", &self.parallel_tool_calls)
             .field("include_stream_usage", &self.include_stream_usage)
             .field("chatgpt_account_id", &self.chatgpt_account_id)
+            .field(
+                "promote_static_instructions_to_developer",
+                &self.promote_static_instructions_to_developer,
+            )
+            .field("wire_hook_count", &self.wire_hooks.len())
             .finish()
     }
 }
@@ -147,7 +180,19 @@ impl OpenAiCompatibleConfig {
             api_mode,
             allow_cumulative_delta,
             chatgpt_account_id: None,
+            promote_static_instructions_to_developer: false,
+            wire_hooks: Vec::new(),
         }
+    }
+
+    pub fn with_wire_hook(mut self, hook: Arc<dyn OpenAiWireHook>) -> Self {
+        self.wire_hooks.push(hook);
+        self
+    }
+
+    pub fn with_promote_static_instructions_to_developer(mut self, enabled: bool) -> Self {
+        self.promote_static_instructions_to_developer = enabled;
+        self
     }
 }
 
@@ -171,6 +216,18 @@ pub struct OpenAiStreamHead {
     pub retry_after: Option<Duration>,
     pub status: u16,
     pub content_type: Option<String>,
+    pub request_id: Option<String>,
+}
+
+impl OpenAiStreamHead {
+    pub fn new(status: u16) -> Self {
+        Self {
+            retry_after: None,
+            status,
+            content_type: None,
+            request_id: None,
+        }
+    }
 }
 
 pub type OpenAiBodyStream = Pin<Box<dyn Stream<Item = Result<Vec<u8>, ProviderError>> + Send>>;
@@ -195,11 +252,56 @@ fn buffered_body_stream(response: OpenAiWireResponse) -> (OpenAiStreamHead, Open
         retry_after: None,
         status: response.status,
         content_type: response.content_type,
+        request_id: None,
     };
     let body = Box::pin(futures_util::stream::iter(
         response.chunks.into_iter().map(Ok),
     ));
     (head, body)
+}
+
+fn extract_request_id(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    for name in ["x-request-id", "request-id", "openai-request-id"] {
+        if let Some(raw) = headers.get(name).and_then(|value| value.to_str().ok()) {
+            if let Some(id) = aifluxon_core::sanitize_error_identifier(raw, 128) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn log_reqwest_transport_failure(
+    error: &reqwest::Error,
+    api_key: &str,
+    phase: &'static str,
+    code: aifluxon_core::ProviderErrorCode,
+) {
+    if !tracing::enabled!(tracing::Level::WARN) {
+        return;
+    }
+    use std::error::Error as StdError;
+    let mut chain = error.to_string();
+    let mut source = error.source();
+    for _ in 0..8 {
+        let Some(cause) = source else { break };
+        chain.push_str(": ");
+        chain.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    let sanitized = crate::common::sanitize_provider_error(chain, &[api_key]);
+    tracing::warn!(
+        category = "agent",
+        component = "agent.provider",
+        event_code = "PROVIDER_TRANSPORT_FAILED",
+        outcome = "failed",
+        phase,
+        failure_kind = code.as_str(),
+        timeout = error.is_timeout(),
+        connect = error.is_connect(),
+        detail = sanitized.as_str(),
+        "Provider HTTP transport error"
+    );
 }
 
 async fn collect_openai_stream(
@@ -245,6 +347,8 @@ async fn send_openai_reqwest(
         } else {
             aifluxon_core::ProviderErrorCode::Transport
         };
+        let redacted = error.without_url();
+        log_reqwest_transport_failure(&redacted, &request.api_key, "request", code);
         ProviderError::new(
             code,
             format!("{}: Provider request could not be sent.", code.as_str()),
@@ -296,6 +400,7 @@ impl OpenAiTransport for ReqwestOpenAiTransport {
         &self,
         request: OpenAiWireRequest,
     ) -> Result<(OpenAiStreamHead, OpenAiBodyStream), ProviderError> {
+        let api_key = request.api_key.clone();
         let response = send_openai_reqwest(self.client()?, &request, None).await?;
         let head = OpenAiStreamHead {
             retry_after: crate::common::retry_after(response.headers()),
@@ -305,11 +410,15 @@ impl OpenAiTransport for ReqwestOpenAiTransport {
                 .get(reqwest::header::CONTENT_TYPE)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_string),
+            request_id: extract_request_id(response.headers()),
         };
         let body = response.bytes_stream().map(move |chunk| {
-            chunk.map(|bytes| bytes.to_vec()).map_err(|_| {
+            chunk.map(|bytes| bytes.to_vec()).map_err(|error| {
+                let redacted = error.without_url();
+                let code = aifluxon_core::ProviderErrorCode::TransientTransport;
+                log_reqwest_transport_failure(&redacted, &api_key, "response_stream", code);
                 ProviderError::new(
-                    aifluxon_core::ProviderErrorCode::TransientTransport,
+                    code,
                     "PROVIDER_TRANSIENT_TRANSPORT: Provider response stream failed.",
                 )
             })
@@ -477,16 +586,47 @@ impl OpenAiCompatibleProvider {
         }
     }
 
+    fn apply_wire_hooks(
+        &self,
+        mode: OpenAiApiMode,
+        model_request: &ModelTurnRequest,
+        wire: &mut OpenAiWireRequest,
+    ) -> Result<(), ProviderError> {
+        if self.config.wire_hooks.is_empty() {
+            return Ok(());
+        }
+        let ctx = WireRequestContext {
+            model_request,
+            api_mode: mode,
+            family: self.config.family,
+        };
+        for hook in &self.config.wire_hooks {
+            hook.before_send(&ctx, wire)?;
+        }
+        Ok(())
+    }
+
     async fn stream_turn(
         &self,
         mode: OpenAiApiMode,
         body: serde_json::Value,
         token: &str,
-        session_key: &str,
+        model_request: &ModelTurnRequest,
         turn_state: Option<&str>,
         sink: Arc<dyn ModelEventSink>,
-    ) -> Result<(u16, String, Option<ModelTurn>, Option<Duration>), ProviderError> {
+    ) -> Result<StreamTurnOutput, ProviderError> {
         let mut diagnostics = diagnostics::StreamDiagnostics::new(mode);
+        let mut wire = self.wire_request(
+            mode,
+            body,
+            token,
+            model_request.session_key.as_str(),
+            turn_state,
+        )?;
+        if let Err(error) = self.apply_wire_hooks(mode, model_request, &mut wire) {
+            diagnostics.fail(&error);
+            return Err(error);
+        }
         tracing::info!(
             category = "agent",
             component = "agent.provider",
@@ -494,10 +634,7 @@ impl OpenAiCompatibleProvider {
             outcome = "started",
             "Provider HTTP exchange started"
         );
-        let response = self
-            .transport
-            .stream(self.wire_request(mode, body, token, session_key, turn_state)?)
-            .await;
+        let response = self.transport.stream(wire).await;
         let (head, mut chunks) = match response {
             Ok(response) => response,
             Err(error) => {
@@ -505,10 +642,15 @@ impl OpenAiCompatibleProvider {
                 return Err(error);
             }
         };
+        let request_id = head
+            .request_id
+            .as_deref()
+            .and_then(|id| aifluxon_core::sanitize_error_identifier(id, 128));
         diagnostics.headers(
             head.status,
             head.content_type.as_deref(),
             head.retry_after.map(|delay| delay.as_millis() as u64),
+            request_id.as_deref(),
         );
         if !(200..300).contains(&head.status) {
             diagnostics.http_error();
@@ -517,13 +659,20 @@ impl OpenAiCompatibleProvider {
             if (head.status == 401 && self.config.credential_source.supports_refresh())
                 || crate::common::is_retryable_http_status(head.status)
             {
-                return Ok((head.status, String::new(), None, head.retry_after));
+                return Ok(StreamTurnOutput {
+                    status: head.status,
+                    preview: String::new(),
+                    turn: None,
+                    retry_after: head.retry_after,
+                    request_id,
+                });
             }
             let mut raw = Vec::new();
             while let Some(chunk) = chunks.next().await {
                 let chunk = match chunk {
                     Ok(chunk) => chunk,
                     Err(error) => {
+                        let error = error.with_request_id(request_id.clone());
                         diagnostics.fail(&error);
                         return Err(error);
                     }
@@ -534,12 +683,13 @@ impl OpenAiCompatibleProvider {
                     break;
                 }
             }
-            return Ok((
-                head.status,
-                String::from_utf8_lossy(&raw).into_owned(),
-                None,
-                head.retry_after,
-            ));
+            return Ok(StreamTurnOutput {
+                status: head.status,
+                preview: String::from_utf8_lossy(&raw).into_owned(),
+                turn: None,
+                retry_after: head.retry_after,
+                request_id,
+            });
         }
         let FamilyWrappedSink {
             sink,
@@ -563,11 +713,18 @@ impl OpenAiCompatibleProvider {
             let chunk = match chunk {
                 Ok(chunk) => chunk,
                 Err(error) => {
+                    let error = error.with_request_id(request_id.clone());
                     decoder.record_failure(&error);
                     return Err(error);
                 }
             };
-            let applied = decoder.push(&chunk, sink.as_ref())?;
+            let applied = match decoder.push(&chunk, sink.as_ref()) {
+                Ok(applied) => applied,
+                Err(error) => {
+                    let error = error.with_request_id(request_id.clone());
+                    return Err(error);
+                }
+            };
             if decoder.is_complete() {
                 break;
             }
@@ -579,7 +736,15 @@ impl OpenAiCompatibleProvider {
                 }
             }
         }
-        let mut turn = decoder.finish(sink.as_ref())?;
+        let mut turn = decoder
+            .finish(sink.as_ref())
+            .map_err(|error| error.with_request_id(request_id.clone()))?;
+        if let Some(ref req_id) = request_id {
+            if let Some(obj) = turn.opaque.as_object_mut() {
+                obj.entry("request_id".to_string())
+                    .or_insert_with(|| Value::String(req_id.clone()));
+            }
+        }
         if let Some(think) = kimi_think {
             think.flush();
             crate::kimi::apply_think_tags_to_turn(&mut turn);
@@ -588,7 +753,13 @@ impl OpenAiCompatibleProvider {
             summary.flush();
             crate::qwen::apply_summary_to_turn(&mut turn);
         }
-        Ok((head.status, String::new(), Some(turn), head.retry_after))
+        Ok(StreamTurnOutput {
+            status: head.status,
+            preview: String::new(),
+            turn: Some(turn),
+            retry_after: head.retry_after,
+            request_id,
+        })
     }
 
     async fn stream_turn_with_auth(
@@ -597,7 +768,7 @@ impl OpenAiCompatibleProvider {
         body: serde_json::Value,
         request: &ModelTurnRequest,
         sink: Arc<dyn ModelEventSink>,
-    ) -> Result<(u16, String, Option<ModelTurn>, String, Option<Duration>), ProviderError> {
+    ) -> Result<(StreamTurnOutput, String), ProviderError> {
         let turn_state = request
             .opaque_state
             .as_ref()
@@ -606,14 +777,7 @@ impl OpenAiCompatibleProvider {
         let mut token = self.resolve_bearer(false).await?;
         let supports_refresh = self.config.credential_source.supports_refresh();
         if !supports_refresh {
-            let fut = self.stream_turn(
-                mode,
-                body,
-                &token,
-                request.session_key.as_str(),
-                turn_state,
-                sink,
-            );
+            let fut = self.stream_turn(mode, body, &token, request, turn_state, sink);
             let streamed = if tracing::enabled!(tracing::Level::INFO) {
                 let exchange = tracing::info_span!(
                     "provider_http_exchange",
@@ -628,7 +792,7 @@ impl OpenAiCompatibleProvider {
                 error.message = crate::common::sanitize_provider_error(error.message, &[&token]);
                 error
             })?;
-            return Ok((streamed.0, streamed.1, streamed.2, token, streamed.3));
+            return Ok((streamed, token));
         }
         let mut body_slot = Some(body);
         let mut retried = false;
@@ -642,7 +806,7 @@ impl OpenAiCompatibleProvider {
                 mode,
                 attempt_body,
                 &token,
-                request.session_key.as_str(),
+                request,
                 turn_state,
                 sink.clone(),
             );
@@ -660,14 +824,22 @@ impl OpenAiCompatibleProvider {
                 error.message = crate::common::sanitize_provider_error(error.message, &[&token]);
                 error
             })?;
-            if streamed.0 == 401 && !retried {
+            if streamed.status == 401 && !retried {
                 token = self.resolve_bearer(true).await?;
                 retried = true;
                 continue;
             }
-            return Ok((streamed.0, streamed.1, streamed.2, token, streamed.3));
+            return Ok((streamed, token));
         }
     }
+}
+
+struct StreamTurnOutput {
+    status: u16,
+    preview: String,
+    turn: Option<ModelTurn>,
+    retry_after: Option<Duration>,
+    request_id: Option<String>,
 }
 
 #[async_trait::async_trait]
@@ -776,7 +948,10 @@ impl OpenAiCompatibleProvider {
         validate_deepseek_image_request(&self.config, mode, &request)?;
         let mut body = match mode {
             OpenAiApiMode::ChatCompletions => build_chat_completions_body(&request),
-            OpenAiApiMode::Responses => build_responses_body(&request),
+            OpenAiApiMode::Responses => build_responses_body_with_options(
+                &request,
+                self.config.promote_static_instructions_to_developer,
+            ),
         };
         decorate::decorate_turn_body(&mut body, &self.config, mode, &request);
         validate_deepseek_request_body_size(&self.config, &request, &body)?;
@@ -804,7 +979,7 @@ impl OpenAiCompatibleProvider {
             .await?;
         if self.config.retry_without_tools_on_tool_mode_error
             && !request.tools.is_empty()
-            && crate::deepseek::tool_mode_error_status(streamed.0)
+            && crate::deepseek::tool_mode_error_status(streamed.0.status)
         {
             request.to_mut().tools.clear();
             request.to_mut().messages.push(aifluxon_core::Message {
@@ -818,7 +993,10 @@ impl OpenAiCompatibleProvider {
             });
             let mut fallback = match mode {
                 OpenAiApiMode::ChatCompletions => build_chat_completions_body(&request),
-                OpenAiApiMode::Responses => build_responses_body(&request),
+                OpenAiApiMode::Responses => build_responses_body_with_options(
+                    &request,
+                    self.config.promote_static_instructions_to_developer,
+                ),
             };
             decorate::decorate_turn_body(&mut fallback, &self.config, mode, &request);
             validate_deepseek_request_body_size(&self.config, &request, &fallback)?;
@@ -826,7 +1004,16 @@ impl OpenAiCompatibleProvider {
                 .stream_turn_with_auth(mode, fallback, &request, sink)
                 .await?;
         }
-        let (status, preview, turn, token, retry_after) = streamed;
+        let (
+            StreamTurnOutput {
+                status,
+                preview,
+                turn,
+                retry_after,
+                request_id,
+            },
+            token,
+        ) = streamed;
         if !(200..300).contains(&status) {
             if crate::common::is_retryable_http_status(status) {
                 return Err(reliability::TurnAttemptError {
@@ -835,7 +1022,8 @@ impl OpenAiCompatibleProvider {
                         format!("PROVIDER_TRANSIENT_HTTP: Provider returned HTTP {status}."),
                     )
                     .with_http_status(status)
-                    .with_retry_after(retry_after),
+                    .with_retry_after(retry_after)
+                    .with_request_id(request_id),
                     retry_after,
                 });
             }
@@ -846,11 +1034,13 @@ impl OpenAiCompatibleProvider {
                 ))
                 .with_http_status(status)
                 .with_retry_after(retry_after)
+                .with_request_id(request_id)
                 .into(),
             );
         }
         let turn = turn.ok_or_else(|| {
             ProviderError::message("Provider returned a success status without a model turn.")
+                .with_request_id(request_id)
         })?;
         reliability::validate_turn(&turn)?;
         Ok(turn)
@@ -1242,6 +1432,7 @@ mod tests {
                     retry_after: None,
                     status: 200,
                     content_type: Some("text/event-stream".to_string()),
+                    request_id: None,
                 },
                 Box::pin(body),
             ))

@@ -524,15 +524,66 @@ def test_custom_http_client_configuration_is_forwarded_and_redacted() -> None:
 
 
 def test_structured_failed_event_preserves_metadata() -> None:
+    from aifluxon import ContentBoundary, ToolCallDelta
     from aifluxon.events import event_from_payload
 
-    event = event_from_payload({"sequence": 2, "run_id": "run", "type": "failed", "message": "slow down",
-                                "error_code": "PROVIDER_RATE_LIMITED", "error_kind": "RateLimited",
-                                "http_status": 429, "retry_after_ms": 2000})
+    event = event_from_payload(
+        {
+            "sequence": 2,
+            "run_id": "run",
+            "type": "failed",
+            "message": "slow down",
+            "error_code": "PROVIDER_RATE_LIMITED",
+            "error_kind": "RateLimited",
+            "http_status": 429,
+            "retry_after_ms": 2000,
+            "upstream_code": "rate_limit_exceeded",
+            "upstream_type": "requests",
+            "upstream_param": "model",
+            "request_id": "req_123",
+        }
+    )
     assert event.error_code == "PROVIDER_RATE_LIMITED"
     assert event.error_kind == "RateLimited"
     assert event.http_status == 429
     assert event.retry_after_ms == 2000
+    assert event.upstream_code == "rate_limit_exceeded"
+    assert event.upstream_type == "requests"
+    assert event.upstream_param == "model"
+    assert event.request_id == "req_123"
+
+    tool_delta = event_from_payload(
+        {
+            "sequence": 3,
+            "run_id": "run",
+            "type": "tool_call_delta",
+            "slot": 1,
+            "call_id": "call_1",
+            "name_delta": "echo",
+            "arguments_delta": "{\"value\":",
+        }
+    )
+    assert isinstance(tool_delta, ToolCallDelta)
+    assert tool_delta.slot == 1
+    assert tool_delta.call_id == "call_1"
+    assert tool_delta.name_delta == "echo"
+    assert tool_delta.arguments_delta == "{\"value\":"
+
+    boundary = event_from_payload(
+        {
+            "sequence": 4,
+            "run_id": "run",
+            "type": "content_boundary",
+            "boundary": "reasoning_part",
+        }
+    )
+    assert isinstance(boundary, ContentBoundary)
+    assert boundary.boundary == "reasoning_part"
+
+    features = ProviderFeatures(ephemeral_instructions="turn-local context")
+    assert features.ephemeral_instructions == "turn-local context"
+    with pytest.raises(InvalidConfigurationError, match="ephemeral_instructions"):
+        ProviderFeatures(ephemeral_instructions="   ")
 
 
 @pytest.mark.asyncio

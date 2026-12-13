@@ -2,13 +2,21 @@ use super::chat_completions::{finished_tool_calls, image_is_file_id, usage_value
 use crate::common::{reconcile_terminal_text, TextDeltaReconciler, ToolCallAssembler};
 use aifluxon_core::{
     ContentPart, ContinuationReason, Message, MessageRole, ModelEventSink, ModelTurn,
-    ModelTurnRequest, ProviderError, ProviderTerminal, ToolInvocationId,
+    ModelTurnRequest, ProviderError, ProviderTerminal, StreamContentBoundary, ToolCallDelta,
+    ToolInvocationId,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 pub fn build_responses_body(request: &ModelTurnRequest) -> Value {
+    build_responses_body_with_options(request, false)
+}
+
+pub fn build_responses_body_with_options(
+    request: &ModelTurnRequest,
+    promote_static_instructions_to_developer: bool,
+) -> Value {
     let mut input = Vec::new();
     let mut instructions = Vec::new();
     let mut collecting_leading_instructions = true;
@@ -23,14 +31,37 @@ pub fn build_responses_body(request: &ModelTurnRequest) -> Value {
         collecting_leading_instructions = false;
         input.extend(message_to_responses_items(message, &mut call_ids));
     }
+    let ephemeral = request
+        .features
+        .ephemeral_instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let top_level_instructions = if promote_static_instructions_to_developer {
+        if !instructions.is_empty() {
+            input.insert(
+                0,
+                json!({
+                    "role": "developer",
+                    "content": [{ "type": "input_text", "text": instructions.join("\n\n") }],
+                }),
+            );
+        }
+        ephemeral.map(str::to_string)
+    } else {
+        if let Some(ephemeral) = ephemeral {
+            instructions.push(ephemeral.to_string());
+        }
+        (!instructions.is_empty()).then(|| instructions.join("\n\n"))
+    };
     let mut body = json!({
         "model": request.model,
         "input": input,
         "stream": true,
         "store": false,
     });
-    if !instructions.is_empty() {
-        body["instructions"] = json!(instructions.join("\n\n"));
+    if let Some(instructions) = top_level_instructions {
+        body["instructions"] = json!(instructions);
     }
     if !request.tools.is_empty() {
         body["tools"] = Value::Array(
@@ -615,6 +646,10 @@ pub struct ResponsesTurnState {
     end_turn: Option<bool>,
     saw_output_done: bool,
     terminal_output_items: Vec<Value>,
+    completed_output_items: Vec<(usize, Value)>,
+    seen_summary_parts: u32,
+    last_summary_index: Option<u64>,
+    seen_message_items: u32,
     text: String,
     reasoning: String,
 }
@@ -639,6 +674,10 @@ impl ResponsesTurnAssembler {
                 end_turn: None,
                 saw_output_done: false,
                 terminal_output_items: Vec::new(),
+                completed_output_items: Vec::new(),
+                seen_summary_parts: 0,
+                last_summary_index: None,
+                seen_message_items: 0,
                 text: String::new(),
                 reasoning: String::new(),
             },
@@ -678,18 +717,7 @@ impl ResponsesTurnAssembler {
                     || event_type == "error"
             })
         {
-            let message = value
-                .pointer("/response/error/message")
-                .or_else(|| value.pointer("/error/message"))
-                .or_else(|| value.get("message"))
-                .and_then(Value::as_str)
-                .unwrap_or("Responses stream failed.");
-            let code = if value.get("type").and_then(Value::as_str) == Some("response.cancelled") {
-                aifluxon_core::ProviderErrorCode::Cancelled
-            } else {
-                aifluxon_core::ProviderErrorCode::FinishError
-            };
-            return Err(ProviderError::new(code, message));
+            return Err(super::streaming::classify_stream_error(value, true));
         }
 
         if self.state.terminal.is_some() {
@@ -723,6 +751,14 @@ impl ResponsesTurnAssembler {
             .map(|index| index as usize);
         match value.get("type").and_then(Value::as_str) {
             Some("response.reasoning_summary_part.added") => {
+                let idx = value.get("summary_index").and_then(Value::as_u64);
+                if self.state.seen_summary_parts > 0 {
+                    sink.on_boundary(StreamContentBoundary::ReasoningPart);
+                }
+                self.state.seen_summary_parts = self.state.seen_summary_parts.saturating_add(1);
+                if idx.is_some() {
+                    self.state.last_summary_index = idx;
+                }
                 let text = value
                     .pointer("/part/text")
                     .and_then(Value::as_str)
@@ -732,6 +768,19 @@ impl ResponsesTurnAssembler {
                 }
             }
             Some("response.reasoning_summary_text.delta") => {
+                if let Some(idx) = value.get("summary_index").and_then(Value::as_u64) {
+                    let changed = self
+                        .state
+                        .last_summary_index
+                        .is_some_and(|previous| previous != idx);
+                    self.state.last_summary_index = Some(idx);
+                    if self.state.seen_summary_parts == 0 {
+                        self.state.seen_summary_parts = 1;
+                    }
+                    if changed {
+                        sink.on_boundary(StreamContentBoundary::ReasoningPart);
+                    }
+                }
                 if let Some(delta) = value.get("delta").and_then(Value::as_str) {
                     self.push_reasoning_summary(value, delta, sink);
                 }
@@ -767,8 +816,17 @@ impl ResponsesTurnAssembler {
                 }
             }
             Some("response.output_item.added") => {
-                if let (Some(index), Some(item)) = (output_index, value.get("item")) {
-                    self.apply_function_call_item(index, item, false);
+                if let Some(item) = value.get("item") {
+                    if item.get("type").and_then(Value::as_str) == Some("message") {
+                        if self.state.seen_message_items > 0 {
+                            sink.on_boundary(StreamContentBoundary::TextMessage);
+                        }
+                        self.state.seen_message_items =
+                            self.state.seen_message_items.saturating_add(1);
+                    }
+                    if let Some(index) = output_index {
+                        self.apply_function_call_item(index, item, false, sink);
+                    }
                 }
             }
             Some("response.function_call_arguments.delta") => {
@@ -778,6 +836,15 @@ impl ResponsesTurnAssembler {
                     self.state
                         .tools
                         .append_responses_arguments(index as u64, delta);
+                    if !delta.is_empty() {
+                        sink.on_tool_call_delta(ToolCallDelta {
+                            slot: index as u64,
+                            call_id: None,
+                            name_delta: None,
+                            arguments_delta: Some(delta),
+                            is_snapshot: false,
+                        });
+                    }
                 }
             }
             Some("response.function_call_arguments.done") => {
@@ -791,14 +858,26 @@ impl ResponsesTurnAssembler {
                         Some(arguments),
                         true,
                     );
+                    if !arguments.is_empty() {
+                        sink.on_tool_call_delta(ToolCallDelta {
+                            slot: index as u64,
+                            call_id: None,
+                            name_delta: None,
+                            arguments_delta: Some(arguments),
+                            is_snapshot: true,
+                        });
+                    }
                 }
             }
             Some("response.output_item.done") => {
                 if let (Some(index), Some(item)) = (output_index, value.get("item")) {
+                    self.record_completed_output_item(index, item.clone());
                     self.state.artifacts.capture(item);
                     match item.get("type").and_then(Value::as_str) {
                         Some("reasoning" | "web_search_call") => self.state.replay.upsert(item),
-                        Some("function_call") => self.apply_function_call_item(index, item, true),
+                        Some("function_call") => {
+                            self.apply_function_call_item(index, item, true, sink);
+                        }
                         _ => {}
                     }
                 }
@@ -959,6 +1038,17 @@ impl ResponsesTurnAssembler {
                 }
             }
             "response.reasoning_summary_text.delta" => {
+                let changed = self
+                    .state
+                    .last_summary_index
+                    .is_some_and(|previous| previous != event.content_index);
+                self.state.last_summary_index = Some(event.content_index);
+                if self.state.seen_summary_parts == 0 {
+                    self.state.seen_summary_parts = 1;
+                }
+                if changed {
+                    sink.on_boundary(StreamContentBoundary::ReasoningPart);
+                }
                 if let Some(emitted) = self
                     .state
                     .reasoning_summary_parts
@@ -976,6 +1066,15 @@ impl ResponsesTurnAssembler {
             "response.function_call_arguments.delta" => {
                 if let Some(index) = event.output_index {
                     self.state.tools.append_responses_arguments(index, delta);
+                    if !delta.is_empty() {
+                        sink.on_tool_call_delta(ToolCallDelta {
+                            slot: index,
+                            call_id: None,
+                            name_delta: None,
+                            arguments_delta: Some(delta),
+                            is_snapshot: false,
+                        });
+                    }
                 }
             }
             _ => {}
@@ -1084,17 +1183,47 @@ impl ResponsesTurnAssembler {
         Ok(())
     }
 
-    fn apply_function_call_item(&mut self, index: usize, item: &Value, snapshot: bool) {
+    fn record_completed_output_item(&mut self, index: usize, item: Value) {
+        if let Some((_, existing)) = self
+            .state
+            .completed_output_items
+            .iter_mut()
+            .find(|(existing_index, _)| *existing_index == index)
+        {
+            *existing = item;
+        } else {
+            self.state.completed_output_items.push((index, item));
+        }
+    }
+
+    fn apply_function_call_item(
+        &mut self,
+        index: usize,
+        item: &Value,
+        snapshot: bool,
+        sink: &dyn ModelEventSink,
+    ) {
         if item.get("type").and_then(Value::as_str) != Some("function_call") {
             return;
         }
-        self.state.tools.upsert_responses_call(
-            index as u64,
-            item.get("call_id").and_then(Value::as_str),
-            item.get("name").and_then(Value::as_str),
-            item.get("arguments").and_then(Value::as_str),
-            snapshot,
-        );
+        let call_id = item.get("call_id").and_then(Value::as_str);
+        let name = item.get("name").and_then(Value::as_str);
+        let arguments = item.get("arguments").and_then(Value::as_str);
+        self.state
+            .tools
+            .upsert_responses_call(index as u64, call_id, name, arguments, snapshot);
+        if call_id.is_some_and(|s| !s.is_empty())
+            || name.is_some_and(|s| !s.is_empty())
+            || arguments.is_some_and(|s| !s.is_empty())
+        {
+            sink.on_tool_call_delta(ToolCallDelta {
+                slot: index as u64,
+                call_id: call_id.filter(|s| !s.is_empty()),
+                name_delta: name.filter(|s| !s.is_empty()),
+                arguments_delta: arguments.filter(|s| !s.is_empty()),
+                is_snapshot: snapshot,
+            });
+        }
     }
 
     fn apply_terminal_snapshot(
@@ -1102,10 +1231,30 @@ impl ResponsesTurnAssembler {
         response: &Value,
         sink: &dyn ModelEventSink,
     ) -> Result<(), ProviderError> {
-        if let Some(output) = response.get("output").and_then(Value::as_array) {
+        let mut hydrated_output = false;
+        let response_output = response.get("output").and_then(Value::as_array);
+        if let Some(output) = response_output.filter(|items| !items.is_empty()) {
+            self.state.terminal_output_items = output.clone();
+        } else if !self.state.completed_output_items.is_empty() {
+            // Some Responses endpoints emit `response.completed` with `"output": []`
+            // even though every finalized item arrived via `response.output_item.done`.
+            let mut sorted = self.state.completed_output_items.clone();
+            sorted.sort_by_key(|(idx, _)| *idx);
+            self.state.terminal_output_items = sorted.into_iter().map(|(_, item)| item).collect();
+            hydrated_output = true;
+        } else if let Some(output) = response_output {
             self.state.terminal_output_items = output.clone();
         }
-        let complete_text = extract_responses_output_text(response);
+        let complete_text = if hydrated_output
+            && response
+                .get("output_text")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+        {
+            extract_output_items_text(&self.state.terminal_output_items)
+        } else {
+            extract_responses_output_text(response)
+        };
         match reconcile_terminal_text(&self.state.text, &complete_text, self.state.saw_output_done)
         {
             Ok(Some(suffix)) => {
@@ -1248,8 +1397,13 @@ fn extract_responses_output_text(value: &Value) -> String {
     value
         .get("output")
         .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .map(|items| extract_output_items_text(items))
+        .unwrap_or_default()
+}
+
+fn extract_output_items_text(items: &[Value]) -> String {
+    items
+        .iter()
         .filter(|item| item.get("type").and_then(Value::as_str) == Some("message"))
         .flat_map(|item| {
             item.get("content")

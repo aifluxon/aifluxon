@@ -42,6 +42,7 @@ class ProviderFeatures:
     image_generation: bool = False
     prompt_cache_key: str | None = None
     explicit_cache: bool = False
+    ephemeral_instructions: str | None = None
 
     def __post_init__(self) -> None:
         for name in ("web_search", "image_generation", "explicit_cache"):
@@ -52,6 +53,11 @@ class ProviderFeatures:
             or not self.prompt_cache_key.strip()
         ):
             _invalid("prompt_cache_key must be a non-empty string or None.")
+        if self.ephemeral_instructions is not None and (
+            not isinstance(self.ephemeral_instructions, str)
+            or not self.ephemeral_instructions.strip()
+        ):
+            _invalid("ephemeral_instructions must be a non-empty string or None.")
 
 
 @dataclass(frozen=True, slots=True)

@@ -2,14 +2,36 @@ use super::tools::descriptor_to_openai_tool;
 use crate::common::{TextDeltaReconciler, ToolCallAssembler};
 use aifluxon_core::{
     ContentPart, Message, MessageRole, ModelEventSink, ModelTurn, ModelTurnRequest,
-    ProviderTerminal, ToolCall,
+    ProviderTerminal, ToolCall, ToolCallDelta,
 };
 use serde_json::{json, Value};
 
 pub fn build_chat_completions_body(request: &ModelTurnRequest) -> Value {
+    let mut messages: Vec<Value> = request.messages.iter().map(message_to_wire).collect();
+    if let Some(ephemeral) = request
+        .features
+        .ephemeral_instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        // Place per-turn ephemeral instructions immediately before the latest user
+        // turn so the leading static system prompt + prior history stay prefix-cached.
+        let insert_at = messages
+            .iter()
+            .rposition(|msg| msg.get("role").and_then(Value::as_str) == Some("user"))
+            .unwrap_or(messages.len());
+        messages.insert(
+            insert_at,
+            json!({
+                "role": "system",
+                "content": ephemeral,
+            }),
+        );
+    }
     let mut body = json!({
         "model": request.model,
-        "messages": request.messages.iter().map(message_to_wire).collect::<Vec<_>>(),
+        "messages": messages,
         "stream": true,
         "stream_options": { "include_usage": true },
     });
@@ -353,6 +375,32 @@ impl ChatCompletionsTurnAssembler {
             for (fallback_position, delta_tool_call) in delta_tool_calls.iter().enumerate() {
                 self.tools
                     .apply_chat_delta(delta_tool_call, fallback_position, is_snapshot);
+                let slot = delta_tool_call
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(fallback_position as u64);
+                let call_id = delta_tool_call
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let func = delta_tool_call.get("function");
+                let name_delta = func
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let arguments_delta = func
+                    .and_then(|f| f.get("arguments"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                if call_id.is_some() || name_delta.is_some() || arguments_delta.is_some() {
+                    sink.on_tool_call_delta(ToolCallDelta {
+                        slot,
+                        call_id,
+                        name_delta,
+                        arguments_delta,
+                        is_snapshot,
+                    });
+                }
             }
         }
     }

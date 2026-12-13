@@ -10,16 +10,66 @@ use crate::{
 use aifluxon_core::{
     ContentPart, ExecutionAuthority, Message, MessageRole, ModelEventSink, ModelProvider,
     ModelTurn, ModelTurnRequest, NoopModelEventSink, OperationDecision, OperationId, OperationMode,
-    ProviderError, ProviderTerminal, RunEvent, RunState, ToolCall, ToolInvocationId,
+    ProviderError, ProviderErrorCode, ProviderTerminal, RunEvent, RunState, StreamContentBoundary,
+    ToolCall, ToolCallDelta, ToolInvocationId,
 };
 use futures_util::future::try_join_all;
 use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+const DEFAULT_INVALID_TOOL_CALL_RECOVERY_NOTICE: &str = "Your previous tool call was rejected before execution because its JSON arguments were malformed or incomplete, so no tool ran. Retry with strictly valid JSON object arguments; if writing a large block of text, split it into smaller chunks and ensure quotes, backslashes, and newlines are properly JSON-escaped.";
+
+/// Controls how [`AgentCoordinator`] handles a tool call whose name cannot be
+/// resolved in [`ToolRegistry`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum UnregisteredToolPolicy {
+    /// Fail the run immediately with a provider error (strict default).
+    #[default]
+    Fail,
+    /// Return a structured `{ "ok": false, "error": ... }` tool result back to the
+    /// model so it can self-correct, failing only after `max_consecutive_rounds`
+    /// consecutive rounds where every requested tool was unregistered.
+    FeedbackToModel { max_consecutive_rounds: u32 },
+}
+
+/// Bounded recovery knobs applied by [`AgentCoordinator`] during registered tool loops.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RuntimeRecoveryPolicy {
+    pub unregistered_tool_policy: UnregisteredToolPolicy,
+    /// Maximum model-assisted retries per round when the provider returns
+    /// `ProviderErrorCode::InvalidToolCall` before any visible output is emitted.
+    pub max_invalid_tool_call_retries: u32,
+}
+
+impl RuntimeRecoveryPolicy {
+    /// Strict compatibility default: fail immediately on unregistered tools and
+    /// do not inject coordinator-level invalid-tool-call recovery prompts.
+    pub const fn strict() -> Self {
+        Self {
+            unregistered_tool_policy: UnregisteredToolPolicy::Fail,
+            max_invalid_tool_call_retries: 0,
+        }
+    }
+
+    /// Recommended resilient agent preset for dynamic tool / MCP hosts:
+    /// converts unregistered tools into actionable tool-result feedback (up to 3
+    /// consecutive rounds) and performs 1 bounded retry on malformed tool-call JSON.
+    pub const fn resilient() -> Self {
+        Self {
+            unregistered_tool_policy: UnregisteredToolPolicy::FeedbackToModel {
+                max_consecutive_rounds: 3,
+            },
+            max_invalid_tool_call_retries: 1,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct AgentCoordinator {
     run_table: RunTable,
     run_id: aifluxon_core::RunId,
+    recovery_policy: RuntimeRecoveryPolicy,
 }
 
 #[derive(Clone, Debug)]
@@ -51,7 +101,16 @@ impl AgentCoordinator {
     }
 
     pub fn for_run(run_table: RunTable, run_id: aifluxon_core::RunId) -> Self {
-        Self { run_table, run_id }
+        Self {
+            run_table,
+            run_id,
+            recovery_policy: RuntimeRecoveryPolicy::default(),
+        }
+    }
+
+    pub fn with_recovery_policy(mut self, policy: RuntimeRecoveryPolicy) -> Self {
+        self.recovery_policy = policy;
+        self
     }
 
     pub fn consume_model_round(&self) -> Result<(), AgentBudgetExceeded> {
@@ -232,6 +291,7 @@ impl AgentCoordinator {
                 .limits(&self.run_id)
                 .map_err(|error| ProviderError::message(error.message()))?,
         );
+        let mut consecutive_unregistered_rounds: u32 = 0;
         loop {
             if cancellation.is_cancelled() {
                 return Err(ProviderError::cancelled());
@@ -242,10 +302,15 @@ impl AgentCoordinator {
                     format!("Agent loop budget exceeded: {:?}", error.kind),
                 )
             })?;
-            let turn = tokio::select! {
-                _ = cancellation.cancelled() => return Err(ProviderError::cancelled()),
-                result = provider.next_turn(request.clone(), sink.clone()) => result?,
-            };
+            let turn = self
+                .next_model_turn_with_recovery(
+                    provider.as_ref(),
+                    &request,
+                    !tools.advertised_tool_names().is_empty(),
+                    sink.clone(),
+                    &cancellation,
+                )
+                .await?;
             self.handle_model_terminal(&turn)?;
             request.opaque_state = Some(turn.opaque.clone());
             if let Some(reason) = turn.terminal.continuation_reason() {
@@ -263,63 +328,171 @@ impl AgentCoordinator {
 
             continuations.reset_incomplete();
             request.messages.push(assistant_message(&turn));
-            let resolved = turn
-                .tool_calls
-                .into_iter()
-                .map(|call| match tools.resolve(&call.name) {
-                    Some(registered) => Ok((call, registered)),
-                    None => Err(ProviderError::message(format!(
-                        "Provider requested unregistered tool `{}`.",
-                        call.name
-                    ))),
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let parallel = resolved.len() > 1
+            enum PlannedToolCall {
+                Resolved(ToolCall, RegisteredTool),
+                Unregistered(ToolCall),
+            }
+            let mut planned = Vec::with_capacity(turn.tool_calls.len());
+            let mut resolved_count = 0usize;
+            let mut first_unregistered_name: Option<String> = None;
+            for call in turn.tool_calls {
+                match tools.resolve(&call.name) {
+                    Some(registered) => {
+                        resolved_count += 1;
+                        planned.push(PlannedToolCall::Resolved(call, registered));
+                    }
+                    None => match self.recovery_policy.unregistered_tool_policy {
+                        UnregisteredToolPolicy::Fail => {
+                            return Err(ProviderError::message(format!(
+                                "Provider requested unregistered tool `{}`.",
+                                call.name
+                            )));
+                        }
+                        UnregisteredToolPolicy::FeedbackToModel { .. } => {
+                            first_unregistered_name.get_or_insert_with(|| call.name.clone());
+                            planned.push(PlannedToolCall::Unregistered(call));
+                        }
+                    },
+                }
+            }
+            if resolved_count == 0 {
+                if let UnregisteredToolPolicy::FeedbackToModel {
+                    max_consecutive_rounds,
+                } = self.recovery_policy.unregistered_tool_policy
+                {
+                    consecutive_unregistered_rounds =
+                        consecutive_unregistered_rounds.saturating_add(1);
+                    if consecutive_unregistered_rounds > max_consecutive_rounds {
+                        let name = first_unregistered_name.as_deref().unwrap_or("unknown");
+                        return Err(ProviderError::message(format!(
+                            "Provider requested unregistered tool `{name}` repeatedly ({consecutive_unregistered_rounds} consecutive rounds)."
+                        )));
+                    }
+                }
+            } else {
+                consecutive_unregistered_rounds = 0;
+            }
+
+            let all_resolved = resolved_count == planned.len();
+            let parallel = all_resolved
+                && planned.len() > 1
                 && can_run_tool_calls_in_parallel(
-                    &resolved
+                    &planned
                         .iter()
-                        .map(|(_, registered)| ParallelToolCall {
-                            descriptor: registered.descriptor(),
+                        .filter_map(|item| match item {
+                            PlannedToolCall::Resolved(_, registered) => Some(ParallelToolCall {
+                                descriptor: registered.descriptor(),
+                            }),
+                            PlannedToolCall::Unregistered(_) => None,
                         })
                         .collect::<Vec<_>>(),
                 );
 
             let results = if parallel {
-                try_join_all(resolved.into_iter().map(|(call, registered)| {
+                try_join_all(planned.into_iter().map(|item| {
                     let coordinator = self.clone();
                     let policy = policy.clone();
                     let authority = authority.clone();
                     let cancellation = cancellation.clone();
                     async move {
-                        coordinator
-                            .execute_registered_tool_resolved(
-                                call,
-                                registered,
-                                policy,
-                                authority,
-                                cancellation,
-                            )
-                            .await
+                        match item {
+                            PlannedToolCall::Resolved(call, registered) => {
+                                coordinator
+                                    .execute_registered_tool_resolved(
+                                        call,
+                                        registered,
+                                        policy,
+                                        authority,
+                                        cancellation,
+                                    )
+                                    .await
+                            }
+                            PlannedToolCall::Unregistered(_) => {
+                                unreachable!("parallel dispatch requires all calls resolved")
+                            }
+                        }
                     }
                 }))
                 .await?
             } else {
-                let mut results = Vec::with_capacity(resolved.len());
-                for (call, registered) in resolved {
-                    results.push(
-                        self.execute_registered_tool_resolved(
-                            call,
-                            registered,
-                            policy.clone(),
-                            authority.clone(),
-                            cancellation.clone(),
-                        )
-                        .await?,
-                    );
+                let mut results = Vec::with_capacity(planned.len());
+                for item in planned {
+                    match item {
+                        PlannedToolCall::Resolved(call, registered) => {
+                            results.push(
+                                self.execute_registered_tool_resolved(
+                                    call,
+                                    registered,
+                                    policy.clone(),
+                                    authority.clone(),
+                                    cancellation.clone(),
+                                )
+                                .await?,
+                            );
+                        }
+                        PlannedToolCall::Unregistered(call) => {
+                            results.push(self.finish_unregistered_tool(&call, &tools)?);
+                        }
+                    }
                 }
                 results
             };
             request.messages.extend(results);
+        }
+    }
+
+    async fn next_model_turn_with_recovery(
+        &self,
+        provider: &dyn ModelProvider,
+        base_request: &ModelTurnRequest,
+        has_registered_tools: bool,
+        sink: Arc<dyn ModelEventSink>,
+        cancellation: &crate::RunCancellationToken,
+    ) -> Result<ModelTurn, ProviderError> {
+        let mut attempt_request = base_request.clone();
+        let mut invalid_retries: u32 = 0;
+        loop {
+            let tracker = Arc::new(TurnVisibleTracker::new(sink.clone()));
+            let result = tokio::select! {
+                _ = cancellation.cancelled() => return Err(ProviderError::cancelled()),
+                result = provider.next_turn(attempt_request, tracker.clone()) => result,
+            };
+            match result {
+                Ok(turn) => return Ok(turn),
+                Err(error) => {
+                    let can_recover = error.code == ProviderErrorCode::InvalidToolCall
+                        && invalid_retries < self.recovery_policy.max_invalid_tool_call_retries
+                        && !tracker.saw_visible_output()
+                        && !cancellation.is_cancelled()
+                        && (!base_request.tools.is_empty() || has_registered_tools)
+                        && !base_request.features.image_generation;
+                    if !can_recover {
+                        return Err(error);
+                    }
+                    invalid_retries = invalid_retries.saturating_add(1);
+                    if tracing::enabled!(tracing::Level::WARN) {
+                        let run_id = self.run_id.hyphenated();
+                        tracing::warn!(
+                            category = "agent",
+                            component = "agent.runtime",
+                            event_code = "RUNTIME_INVALID_TOOL_CALL_RECOVERY",
+                            run_id = run_id.as_str(),
+                            recovery_attempt = invalid_retries,
+                            "Retrying model round with invalid tool-call recovery prompt"
+                        );
+                    }
+                    attempt_request = base_request.clone();
+                    attempt_request.messages.push(Message {
+                        role: MessageRole::User,
+                        content: vec![ContentPart::Text(
+                            DEFAULT_INVALID_TOOL_CALL_RECOVERY_NOTICE.to_string(),
+                        )],
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                        provider_state: None,
+                    });
+                }
+            }
         }
     }
 
@@ -553,6 +726,156 @@ impl AgentCoordinator {
             .map_err(|error| ProviderError::message(error.message()))?;
         Ok(tool_message(call, result))
     }
+
+    fn finish_unregistered_tool(
+        &self,
+        call: &ToolCall,
+        tools: &ToolRegistry,
+    ) -> Result<Message, ProviderError> {
+        self.consume_tool_invocation().map_err(|error| {
+            ProviderError::new(
+                aifluxon_core::ProviderErrorCode::BudgetExceeded,
+                format!("Agent loop budget exceeded: {:?}", error.kind),
+            )
+        })?;
+        let available = tools.advertised_tool_names();
+        let suggestions = suggest_similar_tools(&call.name, &available, 6);
+        let hint = if suggestions.is_empty() {
+            String::new()
+        } else {
+            format!(" Similar available tools: {}.", suggestions.join(", "))
+        };
+        let payload = serde_json::json!({
+            "ok": false,
+            "unregisteredTool": true,
+            "tool": call.name,
+            "suggestions": suggestions,
+            "error": format!(
+                "Tool `{}` is not registered in this run.{hint} Use one of the currently available tools.",
+                call.name
+            ),
+        });
+        let result = ToolResult::from_value(payload);
+        self.run_table
+            .emit(
+                &self.run_id,
+                RunEvent::ToolStarted {
+                    invocation_id: call.id,
+                    name: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                },
+            )
+            .map_err(|error| ProviderError::message(error.message()))?;
+        self.run_table
+            .emit(
+                &self.run_id,
+                RunEvent::ToolFinished {
+                    invocation_id: call.id,
+                    name: call.name.clone(),
+                    result: result.value.clone(),
+                },
+            )
+            .map_err(|error| ProviderError::message(error.message()))?;
+        Ok(tool_message(call, result))
+    }
+}
+
+struct TurnVisibleTracker {
+    inner: Arc<dyn ModelEventSink>,
+    saw_visible: AtomicBool,
+}
+
+impl TurnVisibleTracker {
+    fn new(inner: Arc<dyn ModelEventSink>) -> Self {
+        Self {
+            inner,
+            saw_visible: AtomicBool::new(false),
+        }
+    }
+
+    fn saw_visible_output(&self) -> bool {
+        self.saw_visible.load(Ordering::Relaxed)
+    }
+}
+
+impl ModelEventSink for TurnVisibleTracker {
+    fn on_text_delta(&self, delta: &str) {
+        if !delta.is_empty() {
+            self.saw_visible.store(true, Ordering::Relaxed);
+        }
+        self.inner.on_text_delta(delta);
+    }
+
+    fn on_reasoning_delta(&self, delta: &str) {
+        self.inner.on_reasoning_delta(delta);
+    }
+
+    fn on_tool_call_delta(&self, delta: ToolCallDelta<'_>) {
+        self.inner.on_tool_call_delta(delta);
+    }
+
+    fn on_boundary(&self, boundary: StreamContentBoundary) {
+        self.inner.on_boundary(boundary);
+    }
+
+    fn on_usage(&self, usage: &Value) {
+        self.inner.on_usage(usage);
+    }
+}
+
+fn suggest_similar_tools(requested: &str, available: &[String], limit: usize) -> Vec<String> {
+    if limit == 0 || available.is_empty() {
+        return Vec::new();
+    }
+    let normalize = |raw: &str| -> String {
+        raw.trim()
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() {
+                    ch.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    let req_norm = normalize(requested);
+    let req_tokens: Vec<&str> = req_norm
+        .split('_')
+        .filter(|tok| tok.len() >= 2 && *tok != "mcp")
+        .collect();
+    let mut scored: Vec<(usize, &String)> = available
+        .iter()
+        .map(|cand| {
+            let cand_norm = normalize(cand);
+            let mut score = 0usize;
+            if cand_norm == req_norm {
+                score += 100;
+            } else if !req_norm.is_empty()
+                && (cand_norm.contains(&req_norm) || req_norm.contains(&cand_norm))
+            {
+                score += 30;
+            }
+            for tok in &req_tokens {
+                if cand_norm.contains(tok) {
+                    score += 10;
+                }
+            }
+            (score, cand)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    let mut out = Vec::new();
+    for (score, cand) in scored {
+        if out.len() >= limit {
+            break;
+        }
+        if score == 0 && !out.is_empty() {
+            break;
+        }
+        out.push(cand.clone());
+    }
+    out
 }
 
 struct PendingOperationGuard<'a> {
@@ -1277,5 +1600,315 @@ mod tests {
             .run_table
             .finish_failed(&coordinator.run_id, "failed")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unregistered_tool_feedback_policy_recovers_and_bounds_loops() {
+        struct QueueProvider {
+            turns: std::sync::Mutex<std::collections::VecDeque<Result<ModelTurn, ProviderError>>>,
+            requests: std::sync::Mutex<Vec<ModelTurnRequest>>,
+        }
+        #[async_trait::async_trait]
+        impl ModelProvider for QueueProvider {
+            fn id(&self) -> &aifluxon_core::ProviderId {
+                static ID: std::sync::OnceLock<aifluxon_core::ProviderId> =
+                    std::sync::OnceLock::new();
+                ID.get_or_init(|| aifluxon_core::ProviderId::new("queue-fixture"))
+            }
+            fn capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities::openai_compatible()
+            }
+            async fn next_turn(
+                &self,
+                request: ModelTurnRequest,
+                _sink: Arc<dyn ModelEventSink>,
+            ) -> Result<ModelTurn, ProviderError> {
+                self.requests.lock().unwrap().push(request);
+                self.turns.lock().unwrap().pop_front().expect("queued turn")
+            }
+        }
+        struct OkTool;
+        #[async_trait::async_trait]
+        impl crate::ToolExecutor for OkTool {
+            async fn execute(
+                &self,
+                _: crate::ToolInvocation,
+                _: ToolExecutionContext,
+            ) -> Result<ToolResult, ToolExecutionError> {
+                Ok(ToolResult::from_value(serde_json::json!({ "ok": true })))
+            }
+        }
+
+        let tools = Arc::new(ToolRegistry::new());
+        tools
+            .register(
+                aifluxon_core::ToolDescriptor {
+                    name: "mcp__multisim__check_netlist".to_string(),
+                    description: "Check netlist".to_string(),
+                    input_schema: serde_json::json!({ "type": "object" }),
+                    effect: aifluxon_core::ToolEffect::PureRead,
+                    required_capabilities: vec![],
+                    parallel_safe: true,
+                },
+                Arc::new(OkTool),
+            )
+            .unwrap();
+
+        // Case 1: Mixed valid + unregistered tool call feeds structured error with suggestions back to model,
+        // allowing the model to recover on round 2.
+        let provider = Arc::new(QueueProvider {
+            turns: std::sync::Mutex::new(std::collections::VecDeque::from([
+                Ok(ModelTurn {
+                    text: String::new(),
+                    reasoning: String::new(),
+                    tool_calls: vec![
+                        ToolCall {
+                            id: ToolInvocationId::new(),
+                            name: "mcp__multisim__check_netlist".to_string(),
+                            arguments: serde_json::json!({}),
+                            provider_call_id: Some("call-valid".to_string()),
+                        },
+                        ToolCall {
+                            id: ToolInvocationId::new(),
+                            name: "mcp__multisim__check_layout".to_string(),
+                            arguments: serde_json::json!({}),
+                            provider_call_id: Some("call-missing".to_string()),
+                        },
+                    ],
+                    usage: None,
+                    terminal: ProviderTerminal::ToolCalls,
+                    opaque: Value::Null,
+                }),
+                Ok(ModelTurn {
+                    text: "recovered".to_string(),
+                    reasoning: String::new(),
+                    tool_calls: vec![],
+                    usage: None,
+                    terminal: ProviderTerminal::Stop,
+                    opaque: Value::Null,
+                }),
+            ])),
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+
+        let coordinator =
+            AgentCoordinator::new().with_recovery_policy(RuntimeRecoveryPolicy::resilient());
+        let outcome = coordinator
+            .run_registered_model_tool_loop(
+                provider.clone(),
+                tools.clone(),
+                Arc::new(crate::AllowAllToolPolicy),
+                ExecutionAuthority {
+                    permission_mode: aifluxon_core::PermissionMode::Default,
+                    filesystem_scope: aifluxon_core::AgentFilesystemScope::Isolated,
+                    capabilities: Default::default(),
+                },
+                continuation_request(),
+                Arc::new(NoopModelEventSink),
+            )
+            .await
+            .expect("should recover via structured unregistered tool feedback");
+        assert_eq!(outcome.turn.text, "recovered");
+        assert_eq!(coordinator.execution_count(), 1);
+        {
+            let requests = provider.requests.lock().unwrap();
+            let second_req = &requests[1];
+            let tool_msgs: Vec<_> = second_req
+                .messages
+                .iter()
+                .filter(|m| m.role == aifluxon_core::MessageRole::Tool)
+                .collect();
+            assert_eq!(tool_msgs.len(), 2);
+            let err_text = match &tool_msgs[1].content[0] {
+                aifluxon_core::ContentPart::Text(t) => t.as_str(),
+                _ => panic!("expected text tool feedback"),
+            };
+            assert!(err_text.contains("unregisteredTool"));
+            assert!(err_text.contains("mcp__multisim__check_netlist"));
+        }
+
+        // Case 2: Repeated unregistered-only rounds abort cleanly once max_consecutive_rounds is exceeded.
+        let bad_turn = ModelTurn {
+            text: String::new(),
+            reasoning: String::new(),
+            tool_calls: vec![ToolCall {
+                id: ToolInvocationId::new(),
+                name: "totally_missing".to_string(),
+                arguments: serde_json::json!({}),
+                provider_call_id: Some("call-bad".to_string()),
+            }],
+            usage: None,
+            terminal: ProviderTerminal::ToolCalls,
+            opaque: Value::Null,
+        };
+        let failing_provider = Arc::new(QueueProvider {
+            turns: std::sync::Mutex::new(std::collections::VecDeque::from([
+                Ok(bad_turn.clone()),
+                Ok(bad_turn.clone()),
+                Ok(bad_turn),
+            ])),
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let bounded = AgentCoordinator::new().with_recovery_policy(RuntimeRecoveryPolicy {
+            unregistered_tool_policy: UnregisteredToolPolicy::FeedbackToModel {
+                max_consecutive_rounds: 2,
+            },
+            max_invalid_tool_call_retries: 0,
+        });
+        let err = bounded
+            .run_registered_model_tool_loop(
+                failing_provider,
+                tools,
+                Arc::new(crate::AllowAllToolPolicy),
+                ExecutionAuthority {
+                    permission_mode: aifluxon_core::PermissionMode::Default,
+                    filesystem_scope: aifluxon_core::AgentFilesystemScope::Isolated,
+                    capabilities: Default::default(),
+                },
+                continuation_request(),
+                Arc::new(NoopModelEventSink),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("unregistered tool `totally_missing`"));
+        assert_eq!(bounded.model_rounds(), 3);
+    }
+
+    #[tokio::test]
+    async fn invalid_tool_call_recovery_retries_only_when_no_visible_output_was_emitted() {
+        struct InvalidThenValidProvider {
+            emit_visible_before_error: bool,
+            attempts: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl ModelProvider for InvalidThenValidProvider {
+            fn id(&self) -> &aifluxon_core::ProviderId {
+                static ID: std::sync::OnceLock<aifluxon_core::ProviderId> =
+                    std::sync::OnceLock::new();
+                ID.get_or_init(|| aifluxon_core::ProviderId::new("invalid-tool-fixture"))
+            }
+            fn capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities::openai_compatible()
+            }
+            async fn next_turn(
+                &self,
+                request: ModelTurnRequest,
+                sink: Arc<dyn ModelEventSink>,
+            ) -> Result<ModelTurn, ProviderError> {
+                let attempt = self
+                    .attempts
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if attempt == 0 {
+                    if self.emit_visible_before_error {
+                        sink.on_text_delta("already visible");
+                    }
+                    return Err(ProviderError::new(
+                        aifluxon_core::ProviderErrorCode::InvalidToolCall,
+                        "malformed json arguments",
+                    ));
+                }
+                // Verify corrective feedback message was injected.
+                assert!(request.messages.iter().any(|m| {
+                    m.content.iter().any(|part| match part {
+                        aifluxon_core::ContentPart::Text(t) => {
+                            t.contains("malformed or incomplete")
+                        }
+                        _ => false,
+                    })
+                }));
+                Ok(ModelTurn {
+                    text: "recovered after malformed json".to_string(),
+                    reasoning: String::new(),
+                    tool_calls: vec![],
+                    usage: None,
+                    terminal: ProviderTerminal::Stop,
+                    opaque: Value::Null,
+                })
+            }
+        }
+
+        struct NoopTool;
+        #[async_trait::async_trait]
+        impl crate::ToolExecutor for NoopTool {
+            async fn execute(
+                &self,
+                _: crate::ToolInvocation,
+                _: ToolExecutionContext,
+            ) -> Result<ToolResult, ToolExecutionError> {
+                Ok(ToolResult::from_value(serde_json::json!({ "ok": true })))
+            }
+        }
+        let tools = Arc::new(ToolRegistry::new());
+        tools
+            .register(
+                aifluxon_core::ToolDescriptor {
+                    name: "write_file".to_string(),
+                    description: "Write file".to_string(),
+                    input_schema: serde_json::json!({ "type": "object" }),
+                    effect: aifluxon_core::ToolEffect::PureRead,
+                    required_capabilities: vec![],
+                    parallel_safe: true,
+                },
+                Arc::new(NoopTool),
+            )
+            .unwrap();
+
+        // Unpublished InvalidToolCall recovers cleanly.
+        let recoverable = Arc::new(InvalidThenValidProvider {
+            emit_visible_before_error: false,
+            attempts: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let coordinator =
+            AgentCoordinator::new().with_recovery_policy(RuntimeRecoveryPolicy::resilient());
+        let outcome = coordinator
+            .run_registered_model_tool_loop(
+                recoverable.clone(),
+                tools.clone(),
+                Arc::new(crate::AllowAllToolPolicy),
+                ExecutionAuthority {
+                    permission_mode: aifluxon_core::PermissionMode::Default,
+                    filesystem_scope: aifluxon_core::AgentFilesystemScope::Isolated,
+                    capabilities: Default::default(),
+                },
+                continuation_request(),
+                Arc::new(NoopModelEventSink),
+            )
+            .await
+            .expect("unpublished InvalidToolCall should recover");
+        assert_eq!(outcome.turn.text, "recovered after malformed json");
+        assert_eq!(
+            recoverable
+                .attempts
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+
+        // Published visible text before InvalidToolCall must NOT retry.
+        let published = Arc::new(InvalidThenValidProvider {
+            emit_visible_before_error: true,
+            attempts: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let coordinator2 =
+            AgentCoordinator::new().with_recovery_policy(RuntimeRecoveryPolicy::resilient());
+        let err = coordinator2
+            .run_registered_model_tool_loop(
+                published.clone(),
+                tools,
+                Arc::new(crate::AllowAllToolPolicy),
+                ExecutionAuthority {
+                    permission_mode: aifluxon_core::PermissionMode::Default,
+                    filesystem_scope: aifluxon_core::AgentFilesystemScope::Isolated,
+                    capabilities: Default::default(),
+                },
+                continuation_request(),
+                Arc::new(NoopModelEventSink),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, aifluxon_core::ProviderErrorCode::InvalidToolCall);
+        assert_eq!(
+            published.attempts.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
     }
 }

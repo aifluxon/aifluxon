@@ -336,13 +336,15 @@ RequireApprovalPolicy(mode="blocking_approval", effects=None)
 * `StateChanged`
 * `TextDelta`
 * `ReasoningDelta`
+* `ToolCallDelta` (`slot`, `call_id`, `name_delta`, `arguments_delta`)
+* `ContentBoundary` (`boundary`: `"reasoning_part"` or `"text_message"`)
 * `ToolStarted`
 * `ToolFinished`
 * `OperationRequested` (`operation_id`, `mode`)
 * `UsageUpdated`
 * `ArtifactProduced`
 * `Completed`
-* `Failed`
+* `Failed` (`error_code`, `error_kind`, `http_status`, `retry_after_ms`, `upstream_code`, `upstream_type`, `upstream_param`, `request_id`)
 * `Cancelled`
 
 Every event has `sequence: int`, `run_id: str`, and `type: str`. See [events.md](events.md).
@@ -379,6 +381,7 @@ RunOptions(
     features=ProviderFeatures(
         web_search=False, image_generation=False,
         prompt_cache_key=None, explicit_cache=False,
+        ephemeral_instructions=None,
     ),
     allowed_tools=None, authority=None, session_key=None,
 )

@@ -1139,3 +1139,74 @@ async fn structured_failures_reach_api_results_and_cancellation_stays_clean() {
         assert!(api.snapshot(run.id()).await.is_ok());
     }
 }
+
+#[tokio::test]
+async fn resilient_recovery_policy_recovers_unregistered_tools_unless_explicit_allowlist_is_set() {
+    let executions = Arc::new(AtomicUsize::new(0));
+    let build_tools = || {
+        let tools = ToolRegistry::new();
+        tools
+            .register(
+                read_descriptor(),
+                Arc::new(EchoTool {
+                    executions: executions.clone(),
+                }),
+            )
+            .unwrap();
+        tools
+    };
+
+    // 1. Without allowed_tools, resilient policy feeds unregistered tool error back to the model.
+    let registry = ProviderRegistry::new();
+    registry
+        .register(
+            ProviderId::new("scripted"),
+            scripted(vec![
+                stop_turn("recovered"),
+                tool_turn("missing_tool", "call-missing"),
+            ]),
+        )
+        .unwrap();
+    let api = Aifluxon::builder()
+        .provider_registry(registry)
+        .tool_registry(build_tools())
+        .tool_policy(Arc::new(AllowAllToolPolicy))
+        .event_sink(Arc::new(NoopRunEventSink))
+        .recovery_policy(crate::RuntimeRecoveryPolicy::resilient())
+        .build()
+        .unwrap();
+    let mut handle = api.start(user_request("scripted")).await.unwrap();
+    let result = handle
+        .result()
+        .await
+        .expect("resilient mode should recover");
+    assert_eq!(result.text, "recovered");
+
+    // 2. With explicit allowed_tools, the run stays fail-closed even under resilient policy.
+    let registry2 = ProviderRegistry::new();
+    registry2
+        .register(
+            ProviderId::new("scripted"),
+            scripted(vec![
+                stop_turn("should not reach"),
+                tool_turn("missing_tool", "call-missing-2"),
+            ]),
+        )
+        .unwrap();
+    let api2 = Aifluxon::builder()
+        .provider_registry(registry2)
+        .tool_registry(build_tools())
+        .tool_policy(Arc::new(AllowAllToolPolicy))
+        .event_sink(Arc::new(NoopRunEventSink))
+        .recovery_policy(crate::RuntimeRecoveryPolicy::resilient())
+        .build()
+        .unwrap();
+    let mut restricted_req = user_request("scripted");
+    restricted_req.allowed_tools = Some(vec!["read_file".to_string()]);
+    let mut handle2 = api2.start(restricted_req).await.unwrap();
+    let err = handle2
+        .result()
+        .await
+        .expect_err("explicit allowed_tools must stay fail-closed");
+    assert!(err.to_string().contains("unregistered tool `missing_tool`"));
+}

@@ -29,6 +29,22 @@ pub fn event_to_json(event: &RunEvent) -> Value {
             "type": "reasoning_delta",
             "delta": delta,
         }),
+        RunEvent::ToolCallDelta {
+            slot,
+            call_id,
+            name_delta,
+            arguments_delta,
+        } => json!({
+            "type": "tool_call_delta",
+            "slot": slot,
+            "call_id": call_id,
+            "name_delta": name_delta,
+            "arguments_delta": arguments_delta,
+        }),
+        RunEvent::ContentBoundary { boundary } => json!({
+            "type": "content_boundary",
+            "boundary": boundary,
+        }),
         RunEvent::ToolStarted {
             invocation_id,
             name,
@@ -74,6 +90,18 @@ pub fn event_to_json(event: &RunEvent) -> Value {
                 value["retry_after_ms"] = json!(error
                     .retry_after
                     .map(|delay| delay.as_millis().min(u64::MAX as u128) as u64));
+                if let Some(upstream_code) = error.upstream_code() {
+                    value["upstream_code"] = json!(upstream_code);
+                }
+                if let Some(upstream_type) = error.upstream_type() {
+                    value["upstream_type"] = json!(upstream_type);
+                }
+                if let Some(upstream_param) = error.upstream_param() {
+                    value["upstream_param"] = json!(upstream_param);
+                }
+                if let Some(request_id) = error.request_id() {
+                    value["request_id"] = json!(request_id);
+                }
             }
             value
         }
@@ -127,4 +155,45 @@ fn provider_error_kind_name(code: aifluxon_core::ProviderErrorCode) -> &'static 
 
 fn message_to_json(message: &Message) -> Value {
     serde_json::to_value(message).unwrap_or(Value::Null)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aifluxon_core::{ProviderError, ProviderErrorCode, StreamContentBoundary};
+
+    #[test]
+    fn event_to_json_serializes_tool_call_delta_boundary_and_upstream_error_metadata() {
+        let delta_json = event_to_json(&RunEvent::ToolCallDelta {
+            slot: 2,
+            call_id: Some("call_9".to_string()),
+            name_delta: Some("read_file".to_string()),
+            arguments_delta: Some("{\"path\":".to_string()),
+        });
+        assert_eq!(delta_json["type"], "tool_call_delta");
+        assert_eq!(delta_json["slot"], 2);
+        assert_eq!(delta_json["call_id"], "call_9");
+        assert_eq!(delta_json["name_delta"], "read_file");
+        assert_eq!(delta_json["arguments_delta"], "{\"path\":");
+
+        let boundary_json = event_to_json(&RunEvent::ContentBoundary {
+            boundary: StreamContentBoundary::ReasoningPart,
+        });
+        assert_eq!(boundary_json["type"], "content_boundary");
+        assert_eq!(boundary_json["boundary"], "reasoning_part");
+
+        let err = ProviderError::new(ProviderErrorCode::FinishError, "stream error")
+            .with_upstream_code(Some("usage_limit_exceeded".to_string()))
+            .with_upstream_type(Some("insufficient_quota".to_string()))
+            .with_request_id(Some("req_xyz".to_string()));
+        let failed_json = event_to_json(&RunEvent::Failed {
+            message: err.to_string(),
+            error: Some(err),
+        });
+        assert_eq!(failed_json["type"], "failed");
+        assert_eq!(failed_json["upstream_code"], "usage_limit_exceeded");
+        assert_eq!(failed_json["upstream_type"], "insufficient_quota");
+        assert_eq!(failed_json["request_id"], "req_xyz");
+        assert!(failed_json.get("upstream_param").is_none());
+    }
 }

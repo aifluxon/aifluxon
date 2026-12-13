@@ -426,6 +426,14 @@ impl ModelEventSink for SummaryFilterSink {
         self.inner.on_reasoning_delta(delta);
     }
 
+    fn on_tool_call_delta(&self, delta: aifluxon_core::ToolCallDelta<'_>) {
+        self.inner.on_tool_call_delta(delta);
+    }
+
+    fn on_boundary(&self, boundary: aifluxon_core::StreamContentBoundary) {
+        self.inner.on_boundary(boundary);
+    }
+
     fn on_usage(&self, usage: &Value) {
         self.inner.on_usage(usage);
     }

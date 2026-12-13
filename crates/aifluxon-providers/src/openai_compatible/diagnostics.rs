@@ -14,6 +14,10 @@ pub(super) struct StreamDiagnostics {
     outcome: &'static str,
     failure_code: String,
     http_status: Option<u16>,
+    request_id: Option<String>,
+    upstream_error_code: Option<String>,
+    upstream_error_type: Option<String>,
+    upstream_error_param: Option<String>,
     headers_ms: Option<u64>,
     first_byte_ms: Option<u64>,
     last_byte_ms: Option<u64>,
@@ -58,6 +62,10 @@ impl StreamDiagnostics {
             outcome: "aborted",
             failure_code: String::new(),
             http_status: None,
+            request_id: None,
+            upstream_error_code: None,
+            upstream_error_type: None,
+            upstream_error_param: None,
             headers_ms: None,
             first_byte_ms: None,
             last_byte_ms: None,
@@ -85,11 +93,14 @@ impl StreamDiagnostics {
         status: u16,
         content_type: Option<&str>,
         retry_after_ms: Option<u64>,
+        request_id: Option<&str>,
     ) {
         if !self.enabled {
             return;
         }
         self.http_status = Some(status);
+        self.request_id =
+            request_id.and_then(|value| aifluxon_core::sanitize_error_identifier(value, 128));
         self.headers_ms = Some(self.elapsed_ms());
         self.phase = "reading_body";
         let media_type = match content_type {
@@ -106,6 +117,7 @@ impl StreamDiagnostics {
             http_status = status,
             headers_ms = self.headers_ms.unwrap_or_default(),
             media_type,
+            request_id = self.request_id.as_deref().unwrap_or(""),
             retry_after_present = retry_after_ms.is_some(),
             retry_after_ms = retry_after_ms.unwrap_or_default(),
             "Provider response headers received"
@@ -313,6 +325,22 @@ impl StreamDiagnostics {
             },
             Some(_) => "not_string",
         };
+        let error_obj = value
+            .pointer("/response/error")
+            .or_else(|| value.get("error"))
+            .filter(|entry| entry.is_object());
+        let error_code = error_obj
+            .and_then(|obj| obj.get("code").and_then(Value::as_str))
+            .or_else(|| value.get("error").and_then(Value::as_str))
+            .or_else(|| value.get("code").and_then(Value::as_str))
+            .and_then(|s| aifluxon_core::sanitize_error_identifier(s, 96));
+        let error_type = error_obj
+            .and_then(|obj| obj.get("type").and_then(Value::as_str))
+            .and_then(|s| aifluxon_core::sanitize_error_identifier(s, 96));
+        let error_param = error_obj
+            .and_then(|obj| obj.get("param").and_then(Value::as_str))
+            .or_else(|| value.get("param").and_then(Value::as_str))
+            .and_then(|s| aifluxon_core::sanitize_error_identifier(s, 96));
         let facts = json!({
             "args_state": args_state,
             "status": value.get("status").and_then(Value::as_str).map(|value| value.chars().take(96).collect::<String>()),
@@ -325,6 +353,9 @@ impl StreamDiagnostics {
             "args_bytes": args.and_then(Value::as_str).map(str::len),
             "output_count": value.get("output").and_then(Value::as_array).map(Vec::len),
             "incomplete_reason": value.get("incomplete_details").and_then(|d| d.get("reason")).and_then(Value::as_str).map(|value| value.chars().take(96).collect::<String>()),
+            "error_code": error_code,
+            "error_type": error_type,
+            "error_param": error_param,
         });
         tracing::info!(category = "agent", component = "agent.provider",
             event_code = "PROVIDER_WIRE_STATE", outcome = "observed", wire_kind = kind,
@@ -335,6 +366,18 @@ impl StreamDiagnostics {
         self.outcome = "failed";
         if self.enabled {
             self.failure_code = failure_code(error).to_string();
+            if self.upstream_error_code.is_none() {
+                self.upstream_error_code = error.upstream_code().map(str::to_string);
+            }
+            if self.upstream_error_type.is_none() {
+                self.upstream_error_type = error.upstream_type().map(str::to_string);
+            }
+            if self.upstream_error_param.is_none() {
+                self.upstream_error_param = error.upstream_param().map(str::to_string);
+            }
+            if self.request_id.is_none() {
+                self.request_id = error.request_id().map(str::to_string);
+            }
         }
     }
 
@@ -355,6 +398,7 @@ impl StreamDiagnostics {
 
     pub(super) fn snapshot(&self) -> Value {
         json!({ "protocol": self.protocol, "phase": self.phase, "stream_outcome": self.outcome, "http_status": self.http_status,
+            "request_id": self.request_id,
             "headers_ms": self.headers_ms, "first_byte_ms": self.first_byte_ms,
             "last_byte_ms": self.last_byte_ms, "chunks": self.chunks, "bytes": self.bytes,
             "events": self.events, "event_counts": self.event_counts.iter().map(|(kind, count)| json!({"event_type":kind, "count":count})).collect::<Vec<_>>(),
@@ -362,6 +406,9 @@ impl StreamDiagnostics {
             "observed_tool_slots": self.tool_slots.len(), "details_omitted": self.omitted_details,
             "terminal_seen": self.terminal_seen, "settled": self.decoder_complete, "done_marker": self.done_marker,
             "failure_kind": self.failure_code,
+            "upstream_error_code": self.upstream_error_code,
+            "upstream_error_type": self.upstream_error_type,
+            "upstream_error_param": self.upstream_error_param,
         })
     }
 }

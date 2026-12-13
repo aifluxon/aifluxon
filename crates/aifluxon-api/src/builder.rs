@@ -16,6 +16,7 @@ pub struct AifluxonBuilder {
     provider_state_store: Option<Arc<dyn aifluxon_runtime::ProviderStateStore>>,
     checkpoint_store: Option<Arc<dyn aifluxon_runtime::RunCheckpointStore>>,
     run_table: Option<aifluxon_runtime::RunTable>,
+    recovery_policy: aifluxon_runtime::RuntimeRecoveryPolicy,
 }
 
 impl AifluxonBuilder {
@@ -74,6 +75,11 @@ impl AifluxonBuilder {
         self
     }
 
+    pub fn recovery_policy(mut self, policy: aifluxon_runtime::RuntimeRecoveryPolicy) -> Self {
+        self.recovery_policy = policy;
+        self
+    }
+
     pub fn build(self) -> Result<Aifluxon, AifluxonError> {
         let provider_registry = required(self.provider_registry, "provider_registry")?;
         let tool_registry = required(self.tool_registry, "tool_registry")?;
@@ -100,6 +106,7 @@ impl AifluxonBuilder {
             session_store,
             provider_state_store,
             checkpoint_store,
+            recovery_policy: self.recovery_policy,
         }))
     }
 }

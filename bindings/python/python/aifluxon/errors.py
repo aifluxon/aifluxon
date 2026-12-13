@@ -14,6 +14,10 @@ class AifluxonError(Exception):
         self.error_code: str | None = None
         self.http_status: int | None = None
         self.retry_after_ms: int | None = None
+        self.upstream_code: str | None = None
+        self.upstream_type: str | None = None
+        self.upstream_param: str | None = None
+        self.request_id: str | None = None
 
     def __str__(self) -> str:
         return self.message

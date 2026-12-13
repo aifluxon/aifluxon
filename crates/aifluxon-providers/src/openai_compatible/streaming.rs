@@ -254,14 +254,9 @@ impl LiveStreamDecoder {
         })?;
         self.diagnostics.observe(&value);
         if value.get("error").is_some_and(|error| !error.is_null()) {
-            self.diagnostics.fail(&ProviderError::new(
-                aifluxon_core::ProviderErrorCode::FinishError,
-                "PROVIDER_FINISH_ERROR:",
-            ));
-            return Err(ProviderError::new(
-                aifluxon_core::ProviderErrorCode::FinishError,
-                "PROVIDER_FINISH_ERROR: Provider returned a response error.",
-            ));
+            let error = classify_stream_error(&value, false);
+            self.diagnostics.fail(&error);
+            return Err(error);
         }
         match self.mode {
             OpenAiApiMode::ChatCompletions => self.chat.apply_value(&value, sink),
@@ -352,10 +347,9 @@ fn apply_sse_event_ref(
     })?;
     diagnostics.observe(&value);
     if value.get("error").is_some_and(|error| !error.is_null()) || event.event == Some("error") {
-        return Err(ProviderError::new(
-            aifluxon_core::ProviderErrorCode::FinishError,
-            "PROVIDER_FINISH_ERROR: Provider returned a stream error.",
-        ));
+        let error = classify_stream_error(&value, true);
+        diagnostics.fail(&error);
+        return Err(error);
     }
     match mode {
         OpenAiApiMode::ChatCompletions => chat.apply_value(&value, sink),
@@ -374,6 +368,124 @@ fn apply_sse_event_ref(
         }
     }
     Ok(true)
+}
+
+/// Extracts strictly safe machine identifiers (`code`, `type`, `param`) from an
+/// upstream error event without ever echoing free-form prose or secrets, and
+/// classifies transient stream errors so callers can retry or diagnose cleanly.
+pub(super) fn classify_stream_error(value: &Value, is_sse: bool) -> ProviderError {
+    use aifluxon_core::{sanitize_error_identifier, ProviderErrorCode};
+
+    let err_obj = value
+        .pointer("/response/error")
+        .or_else(|| value.get("error"))
+        .filter(|entry| entry.is_object());
+    let raw_code = err_obj
+        .and_then(|obj| obj.get("code").and_then(Value::as_str))
+        .or_else(|| value.get("error").and_then(Value::as_str))
+        .or_else(|| value.get("code").and_then(Value::as_str));
+    let raw_type = err_obj
+        .and_then(|obj| obj.get("type").and_then(Value::as_str))
+        .or_else(|| {
+            value
+                .get("type")
+                .and_then(Value::as_str)
+                .filter(|t| !matches!(*t, "error" | "response.failed" | "response.cancelled"))
+        });
+    let raw_param = err_obj
+        .and_then(|obj| obj.get("param").and_then(Value::as_str))
+        .or_else(|| value.get("param").and_then(Value::as_str));
+
+    let upstream_code = raw_code.and_then(|s| sanitize_error_identifier(s, 96));
+    let upstream_type = raw_type.and_then(|s| sanitize_error_identifier(s, 96));
+    let upstream_param = raw_param.and_then(|s| sanitize_error_identifier(s, 96));
+
+    let lower_code = upstream_code
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let lower_type = upstream_type
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let event_type = value
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    let code = if event_type == "response.cancelled" || lower_code == "cancelled" {
+        ProviderErrorCode::Cancelled
+    } else if lower_code == "insufficient_quota"
+        || lower_code.contains("usage_limit_exceeded")
+        || lower_code == "quota_exceeded"
+        || lower_code == "billing_hard_limit_reached"
+        || lower_type == "insufficient_quota"
+    {
+        ProviderErrorCode::FinishError
+    } else if matches!(
+        lower_code.as_str(),
+        "rate_limit_exceeded"
+            | "too_many_requests"
+            | "rate_limited"
+            | "rpm_limit_exceeded"
+            | "tpm_limit_exceeded"
+    ) || lower_type == "rate_limit_error"
+    {
+        ProviderErrorCode::RateLimited
+    } else if lower_code == "insufficient_system_resource" {
+        ProviderErrorCode::ResourceUnavailable
+    } else if matches!(
+        lower_code.as_str(),
+        "server_error"
+            | "internal_error"
+            | "internal_server_error"
+            | "overloaded"
+            | "overloaded_error"
+            | "engine_overloaded"
+            | "model_overloaded"
+            | "service_unavailable"
+            | "bad_gateway"
+            | "gateway_timeout"
+            | "upstream_error"
+            | "upstream_timeout"
+            | "timeout"
+            | "request_timeout"
+    ) || matches!(
+        lower_type.as_str(),
+        "server_error" | "overloaded_error" | "api_error"
+    ) {
+        ProviderErrorCode::TransientHttp
+    } else {
+        ProviderErrorCode::FinishError
+    };
+
+    let mut details = Vec::new();
+    if let Some(ref c) = upstream_code {
+        details.push(format!("code: {c}"));
+    }
+    if let Some(ref t) = upstream_type {
+        if upstream_code.as_deref() != Some(t.as_str()) {
+            details.push(format!("type: {t}"));
+        }
+    }
+    if let Some(ref p) = upstream_param {
+        details.push(format!("param: {p}"));
+    }
+    let base = if is_sse {
+        "Provider returned a stream error"
+    } else {
+        "Provider returned a response error"
+    };
+    let message = if details.is_empty() {
+        format!("{}: {base}.", code.as_str())
+    } else {
+        format!("{}: {base} ({}).", code.as_str(), details.join(", "))
+    };
+
+    ProviderError::new(code, message)
+        .with_upstream_code(upstream_code)
+        .with_upstream_type(upstream_type)
+        .with_upstream_param(upstream_param)
 }
 
 struct BorrowedStr<'de>(Cow<'de, str>);

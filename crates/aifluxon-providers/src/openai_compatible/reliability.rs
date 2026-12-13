@@ -1,4 +1,7 @@
-use aifluxon_core::{ModelEventSink, ModelTurn, ProviderError, ProviderTerminal};
+use aifluxon_core::{
+    ModelEventSink, ModelTurn, ProviderError, ProviderTerminal, StreamContentBoundary,
+    ToolCallDelta,
+};
 use serde_json::Value;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -36,6 +39,14 @@ impl ModelEventSink for AttemptSink {
             self.visible.store(true, Ordering::Relaxed);
         }
         self.inner.on_reasoning_delta(delta);
+    }
+
+    fn on_tool_call_delta(&self, delta: ToolCallDelta<'_>) {
+        self.inner.on_tool_call_delta(delta);
+    }
+
+    fn on_boundary(&self, boundary: StreamContentBoundary) {
+        self.inner.on_boundary(boundary);
     }
 
     fn on_usage(&self, usage: &Value) {

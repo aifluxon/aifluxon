@@ -72,6 +72,33 @@ impl ProviderErrorCode {
     }
 }
 
+/// Sanitizes a bounded upstream machine identifier (error code, error type,
+/// parameter path, or request ID) so free-form prose or secrets never cross
+/// into structured metadata or logs.
+pub fn sanitize_error_identifier(raw: &str, max_len: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > max_len {
+        return None;
+    }
+    if trimmed.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':' | b'[' | b']')
+    }) {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+/// Sanitized upstream protocol diagnostics attached to a [`ProviderError`].
+/// Boxed inside `ProviderError` to keep `Result<_, ProviderError>` compact on the stack.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UpstreamErrorDetails {
+    pub code: Option<String>,
+    pub kind: Option<String>,
+    pub param: Option<String>,
+    pub request_id: Option<String>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Error)]
 #[error("{message}")]
 pub struct ProviderError {
@@ -79,6 +106,7 @@ pub struct ProviderError {
     pub code: ProviderErrorCode,
     pub http_status: Option<u16>,
     pub retry_after: Option<Duration>,
+    pub upstream: Option<Box<UpstreamErrorDetails>>,
 }
 
 impl ProviderError {
@@ -92,6 +120,7 @@ impl ProviderError {
             code,
             http_status: None,
             retry_after: None,
+            upstream: None,
         }
     }
 
@@ -112,6 +141,77 @@ impl ProviderError {
     pub fn with_retry_after(mut self, retry_after: Option<Duration>) -> Self {
         self.retry_after = retry_after;
         self
+    }
+
+    fn upstream_mut(&mut self) -> &mut UpstreamErrorDetails {
+        self.upstream
+            .get_or_insert_with(|| Box::new(UpstreamErrorDetails::default()))
+    }
+
+    pub fn with_upstream_code(mut self, upstream_code: Option<String>) -> Self {
+        let sanitized = upstream_code
+            .as_deref()
+            .and_then(|value| sanitize_error_identifier(value, 96));
+        if let Some(code) = sanitized {
+            self.upstream_mut().code = Some(code);
+        } else if let Some(details) = self.upstream.as_mut() {
+            details.code = None;
+        }
+        self
+    }
+
+    pub fn with_upstream_type(mut self, upstream_type: Option<String>) -> Self {
+        let sanitized = upstream_type
+            .as_deref()
+            .and_then(|value| sanitize_error_identifier(value, 96));
+        if let Some(kind) = sanitized {
+            self.upstream_mut().kind = Some(kind);
+        } else if let Some(details) = self.upstream.as_mut() {
+            details.kind = None;
+        }
+        self
+    }
+
+    pub fn with_upstream_param(mut self, upstream_param: Option<String>) -> Self {
+        let sanitized = upstream_param
+            .as_deref()
+            .and_then(|value| sanitize_error_identifier(value, 96));
+        if let Some(param) = sanitized {
+            self.upstream_mut().param = Some(param);
+        } else if let Some(details) = self.upstream.as_mut() {
+            details.param = None;
+        }
+        self
+    }
+
+    pub fn with_request_id(mut self, request_id: Option<String>) -> Self {
+        let sanitized = request_id
+            .as_deref()
+            .and_then(|value| sanitize_error_identifier(value, 128));
+        if let Some(id) = sanitized {
+            self.upstream_mut().request_id = Some(id);
+        } else if let Some(details) = self.upstream.as_mut() {
+            details.request_id = None;
+        }
+        self
+    }
+
+    pub fn upstream_code(&self) -> Option<&str> {
+        self.upstream.as_deref().and_then(|d| d.code.as_deref())
+    }
+
+    pub fn upstream_type(&self) -> Option<&str> {
+        self.upstream.as_deref().and_then(|d| d.kind.as_deref())
+    }
+
+    pub fn upstream_param(&self) -> Option<&str> {
+        self.upstream.as_deref().and_then(|d| d.param.as_deref())
+    }
+
+    pub fn request_id(&self) -> Option<&str> {
+        self.upstream
+            .as_deref()
+            .and_then(|d| d.request_id.as_deref())
     }
 }
 
@@ -152,5 +252,24 @@ mod tests {
             assert_eq!(error.code.is_retryable(), retryable);
             assert_eq!(error.to_string(), "redacted");
         }
+    }
+
+    #[test]
+    fn upstream_metadata_accepts_safe_identifiers_and_rejects_prose() {
+        let error = ProviderError::new(ProviderErrorCode::TransientHttp, "stream failed")
+            .with_upstream_code(Some("server_error".to_string()))
+            .with_upstream_type(Some("invalid_request_error".to_string()))
+            .with_upstream_param(Some("input[0].tools".to_string()))
+            .with_request_id(Some("req_abc-123.xyz".to_string()));
+        assert_eq!(error.upstream_code(), Some("server_error"));
+        assert_eq!(error.upstream_type(), Some("invalid_request_error"));
+        assert_eq!(error.upstream_param(), Some("input[0].tools"));
+        assert_eq!(error.request_id(), Some("req_abc-123.xyz"));
+
+        let unsafe_err = ProviderError::new(ProviderErrorCode::FinishError, "stream failed")
+            .with_upstream_code(Some("secret prompt text with spaces".to_string()))
+            .with_request_id(Some("a".repeat(200)));
+        assert!(unsafe_err.upstream_code().is_none());
+        assert!(unsafe_err.request_id().is_none());
     }
 }

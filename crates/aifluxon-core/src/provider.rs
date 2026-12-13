@@ -120,6 +120,9 @@ pub struct ProviderFeatureRequest {
     pub thinking_budget: Option<String>,
     pub prompt_cache_key: Option<String>,
     pub explicit_cache: bool,
+    /// Per-turn ephemeral instructions kept separate from the reusable static
+    /// system prefix so prompt-cache hits stay stable across turns.
+    pub ephemeral_instructions: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -175,6 +178,76 @@ impl ProviderTerminal {
     }
 }
 
+/// Normalized token accounting extracted from provider-specific usage payloads
+/// (OpenAI Responses, Chat Completions, DeepSeek, Kimi, Qwen, Gemini, Anthropic).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub output_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub total_tokens: u64,
+}
+
+impl TokenUsage {
+    pub fn from_value(value: &Value) -> Option<Self> {
+        let obj = value.as_object()?;
+        if obj.is_empty() {
+            return None;
+        }
+        let input_tokens = obj
+            .get("input_tokens")
+            .or_else(|| obj.get("prompt_tokens"))
+            .and_then(Value::as_u64);
+        let output_tokens = obj
+            .get("output_tokens")
+            .or_else(|| obj.get("completion_tokens"))
+            .and_then(Value::as_u64);
+        let total_tokens = obj.get("total_tokens").and_then(Value::as_u64);
+        let cached_input_tokens = obj
+            .get("input_tokens_details")
+            .and_then(|d| d.get("cached_tokens"))
+            .or_else(|| {
+                obj.get("prompt_tokens_details")
+                    .and_then(|d| d.get("cached_tokens"))
+            })
+            .or_else(|| obj.get("prompt_cache_hit_tokens"))
+            .or_else(|| obj.get("cache_read_input_tokens"))
+            .or_else(|| obj.get("cached_input_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let reasoning_tokens = obj
+            .get("output_tokens_details")
+            .and_then(|d| d.get("reasoning_tokens"))
+            .or_else(|| {
+                obj.get("completion_tokens_details")
+                    .and_then(|d| d.get("reasoning_tokens"))
+            })
+            .or_else(|| obj.get("reasoning_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+
+        if input_tokens.is_none()
+            && output_tokens.is_none()
+            && total_tokens.is_none()
+            && cached_input_tokens == 0
+            && reasoning_tokens == 0
+        {
+            return None;
+        }
+        let input = input_tokens.unwrap_or(0);
+        let output = output_tokens.unwrap_or(0);
+        let total = total_tokens.unwrap_or_else(|| input.saturating_add(output));
+        Some(Self {
+            input_tokens: input,
+            cached_input_tokens,
+            output_tokens: output,
+            reasoning_tokens,
+            total_tokens: total,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ModelTurn {
     pub text: String,
@@ -185,9 +258,45 @@ pub struct ModelTurn {
     pub opaque: Value,
 }
 
+impl ModelTurn {
+    /// Returns normalized token usage when `self.usage` contains recognizable counters.
+    pub fn normalized_usage(&self) -> Option<TokenUsage> {
+        self.usage.as_ref().and_then(TokenUsage::from_value)
+    }
+
+    /// Returns the provider HTTP `request_id` recorded in `opaque`, when present.
+    pub fn request_id(&self) -> Option<&str> {
+        self.opaque
+            .get("request_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+    }
+}
+
+/// Incremental tool-call progress chunk observed while the model streams tool arguments.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ToolCallDelta<'a> {
+    pub slot: u64,
+    pub call_id: Option<&'a str>,
+    pub name_delta: Option<&'a str>,
+    pub arguments_delta: Option<&'a str>,
+    pub is_snapshot: bool,
+}
+
+/// Logical boundary between streamed reasoning summary parts or assistant message items.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamContentBoundary {
+    ReasoningPart,
+    TextMessage,
+}
+
 pub trait ModelEventSink: Send + Sync {
     fn on_text_delta(&self, _delta: &str) {}
     fn on_reasoning_delta(&self, _delta: &str) {}
+    fn on_tool_call_delta(&self, _delta: ToolCallDelta<'_>) {}
+    fn on_boundary(&self, _boundary: StreamContentBoundary) {}
     fn on_usage(&self, _usage: &Value) {}
 }
 
@@ -352,5 +461,61 @@ mod tests {
             assert!(!name.contains("codex"));
             assert!(!name.contains("deepseek"));
         }
+    }
+
+    #[test]
+    fn token_usage_normalizes_responses_chat_deepseek_and_anthropic_shapes() {
+        let responses = serde_json::json!({
+            "input_tokens": 1200,
+            "input_tokens_details": { "cached_tokens": 800 },
+            "output_tokens": 350,
+            "output_tokens_details": { "reasoning_tokens": 120 },
+            "total_tokens": 1550
+        });
+        assert_eq!(
+            TokenUsage::from_value(&responses),
+            Some(TokenUsage {
+                input_tokens: 1200,
+                cached_input_tokens: 800,
+                output_tokens: 350,
+                reasoning_tokens: 120,
+                total_tokens: 1550,
+            })
+        );
+
+        let deepseek = serde_json::json!({
+            "prompt_tokens": 500,
+            "prompt_cache_hit_tokens": 320,
+            "completion_tokens": 80,
+            "completion_tokens_details": { "reasoning_tokens": 40 }
+        });
+        assert_eq!(
+            TokenUsage::from_value(&deepseek),
+            Some(TokenUsage {
+                input_tokens: 500,
+                cached_input_tokens: 320,
+                output_tokens: 80,
+                reasoning_tokens: 40,
+                total_tokens: 580,
+            })
+        );
+
+        let anthropic = serde_json::json!({
+            "input_tokens": 400,
+            "cache_read_input_tokens": 250,
+            "output_tokens": 90
+        });
+        assert_eq!(
+            TokenUsage::from_value(&anthropic),
+            Some(TokenUsage {
+                input_tokens: 400,
+                cached_input_tokens: 250,
+                output_tokens: 90,
+                reasoning_tokens: 0,
+                total_tokens: 490,
+            })
+        );
+
+        assert_eq!(TokenUsage::from_value(&serde_json::json!({})), None);
     }
 }

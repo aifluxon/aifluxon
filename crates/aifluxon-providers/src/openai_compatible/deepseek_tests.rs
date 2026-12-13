@@ -129,6 +129,7 @@ impl OpenAiTransport for ScriptedTransport {
                 retry_after: None,
                 status: 200,
                 content_type: Some("text/event-stream".into()),
+                request_id: None,
             },
             body,
         ))

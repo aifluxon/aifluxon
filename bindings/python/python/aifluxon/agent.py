@@ -573,6 +573,10 @@ class Run:
                 error.error_code = self._failure_event.error_code
                 error.http_status = self._failure_event.http_status
                 error.retry_after_ms = self._failure_event.retry_after_ms
+                error.upstream_code = self._failure_event.upstream_code
+                error.upstream_type = self._failure_event.upstream_type
+                error.upstream_param = self._failure_event.upstream_param
+                error.request_id = self._failure_event.request_id
             self._result.set_exception(error)
         elif self._state == "completed":
             self._result.set_result(

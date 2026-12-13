@@ -1,5 +1,6 @@
 use crate::{
-    ArtifactRef, Message, PendingOperation, RunContext, RunId, RunState, ToolInvocationId,
+    ArtifactRef, Message, PendingOperation, RunContext, RunId, RunState, StreamContentBoundary,
+    ToolInvocationId,
 };
 use serde_json::Value;
 
@@ -16,6 +17,15 @@ pub enum RunEvent {
     },
     ReasoningDelta {
         delta: String,
+    },
+    ToolCallDelta {
+        slot: u64,
+        call_id: Option<String>,
+        name_delta: Option<String>,
+        arguments_delta: Option<String>,
+    },
+    ContentBoundary {
+        boundary: StreamContentBoundary,
     },
     ToolStarted {
         invocation_id: ToolInvocationId,
