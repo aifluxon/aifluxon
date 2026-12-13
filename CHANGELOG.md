@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.3.3 - 2026-12-14
+
+- Classify OpenAI-compatible SSE/JSON stream errors into retryable (`TransientHttp`, `ResourceUnavailable`, `RateLimited`) vs terminal (`FinishError`, `Cancelled`) error codes while attaching sanitized upstream metadata (`upstream_code`, `upstream_type`, `upstream_param`, `request_id`) via boxed `UpstreamErrorDetails` without leaking upstream prose, plus sanitized transport cause logging and `x-request-id` propagation.
+- Add dynamic tool lifecycle APIs (`DynamicToolResolver`, `ToolAdvertisementFilter`, `register_hidden`, `upsert`, `upsert_hidden`, `unregister`, `descriptors_with_budget`) while keeping explicit allowlists (`subset`) fail-closed, and add opt-in `RuntimeRecoveryPolicy` (`UnregisteredToolPolicy::FeedbackToModel` and bounded unpublished `InvalidToolCall` recovery).
+- Emit incremental `ToolCallDelta` and `StreamContentBoundary` (`ReasoningPart` / `TextMessage`) events across Responses, Chat Completions, `aifluxon-api`, and Python bindings; hydrate empty `response.completed` outputs from finalized `response.output_item.done` items.
+- Add typed `OpenAiWireHook`, normalized `TokenUsage` (`ModelTurn::normalized_usage`), and prefix-cache-friendly `ephemeral_instructions` / Responses developer-role promotion; fix Python `RUN_BUDGET_EXCEEDED` error kind classification.
+
 ## 0.3.2 - 2026-12-05
 
 - Replace per-run Python event polling threads with a Tokio-native batched push pump and direct PyO3 dict serialization, eliminating ThreadPoolExecutor exhaustion deadlocks under concurrent approval-paused runs and speeding up Python SSE streaming.
